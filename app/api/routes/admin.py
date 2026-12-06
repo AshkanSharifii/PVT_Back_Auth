@@ -14,6 +14,7 @@ from app.schemas.admin import (
     CreateWorkplaceRequest,
     RolesCatalogOut,
     SetUserStatusRequest,
+    UpdateDepartmentRequest,
     UpdateRolesRequest,
     UpdateWorkplaceRequest,
 )
@@ -145,8 +146,17 @@ async def update_roles(
     db: AsyncSession = Depends(get_db),
 ):
     try:
+        data = payload.model_dump(exclude_unset=True)
         return await admin_service.update_membership_roles(
-            db, auth, user_id, membership_id, list(payload.roles)
+            db,
+            auth,
+            user_id,
+            membership_id,
+            list(payload.roles),
+            department_id=data.get("department_id"),
+            display_name=data.get("display_name"),
+            phone=data.get("phone"),
+            update_department="department_id" in data,
         )
     except AdminError as exc:
         _raise(exc)
@@ -252,6 +262,31 @@ async def create_department(
 ):
     try:
         return await admin_service.create_department(db, auth, payload)
+    except AdminError as exc:
+        _raise(exc)
+
+
+@router.patch("/departments/{department_id}")
+async def update_department(
+    department_id: str,
+    payload: UpdateDepartmentRequest,
+    auth: AuthContext = Depends(require_permission("departments.manage")),
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        return await admin_service.update_department(db, auth, department_id, payload)
+    except AdminError as exc:
+        _raise(exc)
+
+
+@router.delete("/departments/{department_id}")
+async def delete_department(
+    department_id: str,
+    auth: AuthContext = Depends(require_permission("departments.manage")),
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        return await admin_service.delete_department(db, auth, department_id)
     except AdminError as exc:
         _raise(exc)
 

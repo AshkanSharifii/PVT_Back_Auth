@@ -87,6 +87,13 @@ def _is_synthetic_account_email(email: str | None) -> bool:
     return value.endswith("@users.tebnote.app") or value.endswith("@tebnote.local")
 
 
+def _public_account_email(email: str | None) -> str:
+    """Hide internal phone-derived placeholders from API/session payloads."""
+    if _is_synthetic_account_email(email):
+        return ""
+    return (email or "").strip()
+
+
 def _signup_fallback_password() -> str:
     token = new_opaque_token()
     return f"TebNote#{token[:10]}"
@@ -212,7 +219,7 @@ def to_session_user(user: User, membership: Membership) -> SessionUser:
         raise AuthError("Workplace not found.", status_code=500)
     return SessionUser(
         id=user.id,
-        email=user.email,
+        email=_public_account_email(user.email),
         display_name=user.display_name,
         preferred_language=user.preferred_language.value,  # type: ignore[arg-type]
         roles=list(membership.roles),  # type: ignore[arg-type]

@@ -26,6 +26,7 @@ from app.db.models import (
 from app.dependencies import AuthContext
 from app.schemas.admin import (
     CreateDepartmentRequest,
+    UpdateDepartmentRequest,
     CreateUserRequest,
     CreateWorkplaceRequest,
     DashboardStatsOut,
@@ -86,9 +87,11 @@ def _membership_out(m: Membership) -> MembershipOut:
 
 
 def _user_out(user: User, *, invite_url: str | None = None, sms_sent: bool | None = None) -> UserAccountOut:
+    from app.services.auth_service import _public_account_email
+
     return UserAccountOut(
         id=user.id,
-        email=user.email,
+        email=_public_account_email(user.email),
         phone=user.phone,
         display_name=user.display_name,
         preferred_language=user.preferred_language.value,  # type: ignore[arg-type]
@@ -364,16 +367,12 @@ def _normalize_status(raw: str) -> MembershipStatus:
         "banned": "suspended",
         "unban": "active",
         "unbanned": "active",
-        "delete": "revoked",
-        "deleted": "revoked",
     }
     value = aliases.get(value, value)
     try:
         return MembershipStatus(value)
     except ValueError as exc:
-        raise AdminError(
-            "Invalid status. Use active, invited, suspended (ban), expired, or revoked."
-        ) from exc
+        raise AdminError("Invalid status. Use active or suspended (ban).") from exc
 
 
 def _assert_admin_site_scope(auth: AuthContext, user: User) -> None:
@@ -407,15 +406,17 @@ async def set_user_status(
     status: str,
 ) -> UserAccountOut:
     if user_id == auth.user_id and _normalize_status(status) != MembershipStatus.active:
-        raise AdminError("You cannot ban or revoke your own account.", status_code=400)
+        raise AdminError("You cannot suspend your own account.", status_code=400)
     user = await _load_user(db, user_id)
     _assert_may_manage(auth, user)
     _assert_admin_site_scope(auth, user)
     new_status = _normalize_status(status)
+    if new_status not in {MembershipStatus.active, MembershipStatus.suspended}:
+        raise AdminError("Invalid status. Use active or suspended (ban).")
     user.status = new_status
 
-    # Keep site memberships aligned when banning / revoking.
-    if new_status in {MembershipStatus.suspended, MembershipStatus.revoked, MembershipStatus.expired}:
+    # Keep site memberships aligned when suspending / reactivating.
+    if new_status == MembershipStatus.suspended:
         for membership in user.memberships:
             if "owner" not in auth.roles and membership.workplace_id != auth.workplace_id:
                 continue
@@ -469,6 +470,11 @@ async def update_membership_roles(
     user_id: str,
     membership_id: str,
     roles: list[str],
+    *,
+    department_id: str | None = None,
+    display_name: str | None = None,
+    phone: str | None = None,
+    update_department: bool = False,
 ) -> UserAccountOut:
     if "owner" in roles:
         raise AdminError("Cannot assign owner role via admin panel.")
@@ -498,6 +504,44 @@ async def update_membership_roles(
         )
     if "owner" in (membership.roles or []):
         raise AdminError("Platform owner memberships cannot be edited.", status_code=403)
+    if update_department:
+        if department_id:
+            if "owner" not in auth.roles and auth.department_id and department_id != auth.department_id:
+                raise AdminError(
+                    "Department admins may only assign users to their own department.",
+                    status_code=403,
+                )
+            dept = await db.get(Department, department_id)
+            if dept is None or dept.workplace_id != membership.workplace_id:
+                raise AdminError("Department not found for this workplace.")
+            membership.department_id = department_id
+        else:
+            if "owner" not in auth.roles and auth.department_id:
+                raise AdminError(
+                    "Department admins must keep users in their assigned department.",
+                    status_code=403,
+                )
+            membership.department_id = None
+    if display_name and display_name.strip():
+        user.display_name = display_name.strip()
+    if phone and str(phone).strip():
+        from app.core.sms import normalize_iran_phone
+
+        normalized_phone = normalize_iran_phone(phone)
+        if not normalized_phone:
+            raise AdminError("Phone is invalid.")
+        if normalized_phone != (user.phone or ""):
+            conflict = await db.execute(
+                select(User).where(User.phone == normalized_phone, User.id != user.id)
+            )
+            if conflict.scalar_one_or_none():
+                raise AdminError("Phone number already registered.")
+            old_phone = user.phone or ""
+            user.phone = normalized_phone
+            # Keep internal synthetic mailbox aligned with phone when it was phone-derived.
+            synthetic_old = f"user-{''.join(ch for ch in old_phone if ch.isdigit())}@users.tebnote.app"
+            if not user.email or user.email.endswith("@users.tebnote.app") or user.email == synthetic_old:
+                user.email = f"user-{normalized_phone}@users.tebnote.app"
     membership.roles = roles
     await db.commit()
     user = await _load_user(db, user_id)
@@ -780,6 +824,56 @@ async def create_department(
         code=dept.code,
         status=dept.status.value,  # type: ignore[arg-type]
     )
+
+
+async def update_department(
+    db: AsyncSession,
+    auth: AuthContext,
+    department_id: str,
+    payload: UpdateDepartmentRequest,
+) -> DepartmentAdminOut:
+    if "owner" not in auth.roles and auth.department_id:
+        raise AdminError("Only site-wide admins can edit departments.", status_code=403)
+    dept = await db.get(Department, department_id)
+    if dept is None:
+        raise AdminError("Department not found.", status_code=404)
+    if "owner" not in auth.roles and dept.workplace_id != auth.workplace_id:
+        raise AdminError("Forbidden.", status_code=403)
+    name = payload.name.strip()
+    if not name:
+        raise AdminError("Name is required.")
+    dept.name = name
+    await db.commit()
+    return DepartmentAdminOut(
+        id=dept.id,
+        workplace_id=dept.workplace_id,
+        name=dept.name,
+        code=dept.code,
+        status=dept.status.value,  # type: ignore[arg-type]
+    )
+
+
+async def delete_department(
+    db: AsyncSession,
+    auth: AuthContext,
+    department_id: str,
+) -> dict:
+    if "owner" not in auth.roles and auth.department_id:
+        raise AdminError("Only site-wide admins can delete departments.", status_code=403)
+    dept = await db.get(Department, department_id)
+    if dept is None:
+        raise AdminError("Department not found.", status_code=404)
+    if "owner" not in auth.roles and dept.workplace_id != auth.workplace_id:
+        raise AdminError("Forbidden.", status_code=403)
+    # Unassign people first so membership FK does not block delete.
+    memberships = (
+        await db.execute(select(Membership).where(Membership.department_id == department_id))
+    ).scalars().all()
+    for membership in memberships:
+        membership.department_id = None
+    await db.delete(dept)
+    await db.commit()
+    return {"ok": True}
 
 
 async def dashboard_stats(db: AsyncSession, auth: AuthContext) -> DashboardStatsOut:

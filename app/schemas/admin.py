@@ -50,7 +50,7 @@ class CreateUserRequest(CamelModel):
 
 
 class SetUserStatusRequest(CamelModel):
-    """active | invited | suspended | expired | revoked — also accepts ban→suspended, unban→active."""
+    """active | suspended — also accepts ban→suspended, unban→active. Revoke is not used."""
 
     status: str = Field(min_length=1)
 
@@ -61,6 +61,9 @@ class BanUserRequest(CamelModel):
 
 class UpdateRolesRequest(CamelModel):
     roles: list[Role] = Field(min_length=1)
+    department_id: str | None = None
+    display_name: str | None = Field(default=None, min_length=1, max_length=255)
+    phone: str | None = Field(default=None, min_length=8, max_length=32)
 
 
 class CreateDepartmentRequest(CamelModel):
@@ -68,6 +71,10 @@ class CreateDepartmentRequest(CamelModel):
     name: str = Field(min_length=1, max_length=255)
     # Optional — generated from name when omitted.
     code: str | None = Field(default=None, max_length=64)
+
+
+class UpdateDepartmentRequest(CamelModel):
+    name: str = Field(min_length=1, max_length=255)
 
 
 class DepartmentAdminOut(CamelModel):
