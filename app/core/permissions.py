@@ -70,6 +70,15 @@ VALID_ROLES = frozenset(ROLE_PERMISSIONS.keys())
 ASSIGNABLE_ROLES = frozenset({"doctor", "staff", "admin"})  # owner is platform-reserved
 
 
+def assert_assignable_role_combo(roles: list[str]) -> None:
+    """Doctor↔staff exclusive; staff↔admin exclusive; doctor+admin allowed."""
+    role_set = {str(role).lower() for role in roles}
+    if "doctor" in role_set and "staff" in role_set:
+        raise ValueError("A user cannot be both doctor and staff.")
+    if "staff" in role_set and "admin" in role_set:
+        raise ValueError("A staff user cannot also be admin.")
+
+
 def permissions_for_roles(roles: list[str]) -> list[str]:
     granted: set[str] = set()
     for role in roles:

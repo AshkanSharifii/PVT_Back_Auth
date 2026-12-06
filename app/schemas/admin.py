@@ -66,7 +66,8 @@ class UpdateRolesRequest(CamelModel):
 class CreateDepartmentRequest(CamelModel):
     workplace_id: str
     name: str = Field(min_length=1, max_length=255)
-    code: str = Field(min_length=1, max_length=64)
+    # Optional — generated from name when omitted.
+    code: str | None = Field(default=None, max_length=64)
 
 
 class DepartmentAdminOut(CamelModel):

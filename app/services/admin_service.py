@@ -8,7 +8,7 @@ from sqlalchemy.orm import selectinload
 
 from app.config import get_settings
 from app.core.ids import new_id, new_opaque_token
-from app.core.permissions import ASSIGNABLE_ROLES
+from app.core.permissions import ASSIGNABLE_ROLES, assert_assignable_role_combo
 from app.core.security import hash_password, hash_token
 from app.db.models import (
     Department,
@@ -222,6 +222,10 @@ async def create_user(
         )
     if not set(roles).issubset(ASSIGNABLE_ROLES):
         raise AdminError("Invalid role in request.")
+    try:
+        assert_assignable_role_combo(roles)
+    except ValueError as exc:
+        raise AdminError(str(exc)) from exc
 
     wp = await db.get(Workplace, payload.workplace_id)
     if wp is None:
@@ -478,6 +482,10 @@ async def update_membership_roles(
         raise AdminError("Cannot assign owner role via admin panel.")
     if not set(roles).issubset(ASSIGNABLE_ROLES):
         raise AdminError("Invalid role in request.")
+    try:
+        assert_assignable_role_combo(roles)
+    except ValueError as exc:
+        raise AdminError(str(exc)) from exc
     user = await _load_user(db, user_id)
     _assert_may_manage(auth, user)
     _assert_admin_site_scope(auth, user)
@@ -745,7 +753,13 @@ async def create_department(
     wp = await db.get(Workplace, payload.workplace_id)
     if wp is None:
         raise AdminError("Workplace not found.", status_code=404)
-    code = payload.code.strip().upper()
+    name = payload.name.strip()
+    raw_code = (payload.code or "").strip().upper()
+    if not raw_code:
+        slug = "".join(ch if ch.isalnum() else "-" for ch in name.upper())
+        slug = "-".join(part for part in slug.split("-") if part)[:24]
+        raw_code = slug or f"DEPT-{new_id('x')[-8:].upper()}"
+    code = raw_code
     existing = await db.execute(
         select(Department).where(
             Department.workplace_id == payload.workplace_id,
@@ -753,11 +767,15 @@ async def create_department(
         )
     )
     if existing.scalar_one_or_none():
-        raise AdminError("Department code already exists.")
+        # Auto-suffix when name-derived codes collide.
+        if not (payload.code or "").strip():
+            code = f"{code[:20]}-{new_id('x')[-4:].upper()}"
+        else:
+            raise AdminError("Department code already exists.")
     dept = Department(
         id=new_id("dept"),
         workplace_id=payload.workplace_id,
-        name=payload.name.strip(),
+        name=name,
         code=code,
         status=WorkplaceStatus.active,
     )
