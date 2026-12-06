@@ -103,9 +103,9 @@ class Settings(BaseSettings):
     # Dedicated/line number for bulk SMS (credentials, invites). Digits only.
     sms_ir_line_number: str = ""
     sms_ir_timeout_seconds: float = 15.0
-    # SMS when admin creates a user (phone placeholders: {phone}, {password}).
+    # SMS when admin creates a user. Password is optional (set later in Settings).
     sms_ir_credentials_message_template: str = (
-        "Your TebNote account was created.\nPhone: {phone}\nPassword: {password}\nSign in and change your password."
+        "Your TebNote account was created.\nSign in with your phone OTP. You can set a password later in Settings."
     )
 
     # --- ZarinPal subscription + signup payments (fill merchant id yourself) ---

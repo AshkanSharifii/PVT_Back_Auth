@@ -283,17 +283,12 @@ async def create_user(
             user.phone = phone
         elif user.phone != phone:
             raise AdminError("Phone number does not match this account.")
-        plain_password = (
-            payload.password
-            if payload.password and len(payload.password) >= 8
-            else new_opaque_token()[:12]
-        )
-        user.password_hash = hash_password(plain_password)
-        result = await notification_service.send_user_credentials_sms(
-            db,
-            phone=phone,
-            password=plain_password,
-        )
+        # Password is optional product-wise: keep an unusable hash until they set one in Settings.
+        if payload.password and len(payload.password) >= 8:
+            user.password_hash = hash_password(payload.password)
+        elif not user.password_hash:
+            user.password_hash = hash_password(new_opaque_token())
+        result = await notification_service.send_user_credentials_sms(db, phone=phone)
         sms_sent = bool(result.get("sent") or result.get("demo") or not settings.sms_live)
         await db.commit()
         user = await _load_user(db, user.id)
@@ -304,10 +299,11 @@ async def create_user(
     if conflict.scalar_one_or_none():
         raise AdminError("Phone number already registered.")
 
+    # Optional password: if admin did not supply one, store unusable hash — login is phone OTP.
     plain_password = (
         payload.password
         if payload.password and len(payload.password) >= 8
-        else new_opaque_token()[:12]
+        else None
     )
     user = User(
         id=new_id("user"),
@@ -316,7 +312,7 @@ async def create_user(
         display_name=payload.display_name.strip(),
         preferred_language=Language(payload.preferred_language),
         status=MembershipStatus.invited if invited else MembershipStatus.active,
-        password_hash=hash_password(plain_password),
+        password_hash=hash_password(plain_password or new_opaque_token()),
     )
     db.add(user)
     await db.flush()
@@ -353,11 +349,7 @@ async def create_user(
         )
         await notification_service.send_invite_sms(db, phone=phone, invite_url=invite_url)
     else:
-        result = await notification_service.send_user_credentials_sms(
-            db,
-            phone=phone,
-            password=plain_password,
-        )
+        result = await notification_service.send_user_credentials_sms(db, phone=phone)
         sms_sent = bool(result.get("sent") or result.get("demo") or not settings.sms_live)
 
     await db.commit()

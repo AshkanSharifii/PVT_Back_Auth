@@ -68,12 +68,12 @@ async def send_user_credentials_sms(
     *,
     phone: str,
     email: str | None = None,
-    password: str,
+    password: str | None = None,
 ) -> dict[str, Any]:
-    """SMS account-created notice with phone + temp password when an admin adds a user."""
+    """SMS account-created notice when an admin adds a user (OTP login; password optional later)."""
     message = settings.sms_ir_credentials_message_template.format(
         phone=phone,
-        password=password,
+        password=password or "",
         email=email or "",
     )
     try:
