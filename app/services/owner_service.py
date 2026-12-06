@@ -173,16 +173,19 @@ async def get_platform_health(db: AsyncSession) -> PlatformHealthOut:
     result = await db.execute(
         select(Workplace).where(Workplace.status == WorkplaceStatus.active)
     )
-    mrr = 0.0
+    mrr_usd = 0.0
+    mrr_rial = 0
     for wp in result.scalars().all():
         plan = get_plan(wp.plan.value)
         if plan:
-            mrr += float(plan["price_monthly_usd"])
+            mrr_usd += float(plan.get("price_monthly_usd") or 0)
+            mrr_rial += int(plan.get("price_monthly_rial") or 0)
     return PlatformHealthOut(
         api="ok",
         mock_mode=not settings.sms_live or not settings.zarinpal_live,
         active_sites=int(active_sites or 0),
-        mrr_usd=mrr,
+        mrr_usd=mrr_usd,
+        mrr_rial=mrr_rial,
         open_incidents=0,
         zarinpal_configured=settings.zarinpal_live,
         sms_configured=settings.sms_live,

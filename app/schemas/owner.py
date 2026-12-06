@@ -67,7 +67,8 @@ class PlatformHealthOut(CamelModel):
     api: Literal["ok", "degraded"] = "ok"
     mock_mode: bool
     active_sites: int
-    mrr_usd: float
+    mrr_usd: float = 0
+    mrr_rial: int = 0
     open_incidents: int = 0
     zarinpal_configured: bool
     sms_configured: bool
