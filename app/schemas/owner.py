@@ -5,7 +5,7 @@ from typing import Literal
 
 from pydantic import EmailStr, Field
 
-from app.schemas.auth import CamelModel, SitePlan
+from app.schemas.auth import CamelModel, Role, SitePlan
 
 
 class PlanDefinitionOut(CamelModel):
@@ -79,7 +79,8 @@ class SiteInviteCreateRequest(CamelModel):
     display_name: str = Field(min_length=1, max_length=255)
     phone: str = Field(min_length=8, max_length=32)
     password: str | None = Field(default=None, min_length=8, max_length=128)
-    roles: list[str] = Field(default_factory=lambda: ["admin"])
+    roles: list[Role] = Field(min_length=1)
+    department_id: str | None = None
     delivery: Literal["password", "invite"] = "invite"
 
 

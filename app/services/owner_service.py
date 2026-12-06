@@ -194,11 +194,12 @@ async def create_site_invite(
     auth: AuthContext,
     *,
     workplace_id: str,
-    email: str,
+    email: str | None,
     display_name: str,
     phone: str,
     password: str | None,
     roles: list[str],
+    department_id: str | None = None,
     delivery: str,
 ) -> SiteInviteOut:
     created = await admin_service.create_user(
@@ -211,6 +212,7 @@ async def create_site_invite(
             password=password,
             roles=roles,  # type: ignore[arg-type]
             workplace_id=workplace_id,
+            department_id=department_id,
             delivery=delivery,  # type: ignore[arg-type]
         ),
     )

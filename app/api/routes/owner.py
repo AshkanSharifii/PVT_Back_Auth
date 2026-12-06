@@ -129,11 +129,12 @@ async def create_invite(
             db,
             auth,
             workplace_id=payload.workplace_id,
-            email=str(payload.email),
+            email=str(payload.email) if payload.email else None,
             display_name=payload.display_name,
             phone=payload.phone,
             password=payload.password,
-            roles=payload.roles or ["admin"],
+            roles=list(payload.roles),
+            department_id=payload.department_id,
             delivery=payload.delivery,
         )
     except (OwnerError, AdminError) as exc:
