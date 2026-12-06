@@ -11,7 +11,7 @@ from app.core.ids import new_id, new_opaque_token
 from app.core.kafka import publish_auth_event
 from app.core.mfa import generate_totp_secret, provisioning_uri, verify_totp
 from app.core.permissions import permissions_for_roles
-from app.core.plans import PUBLIC_PLANS, get_plan, is_plan_id
+from app.core.plans import PUBLIC_PLANS, get_plan, is_plan_id, plan_amount_rial
 from app.core.redis import delete_key, delete_prefix, get_json, rate_limit, set_json
 from app.core.security import (
     create_access_token,
@@ -21,6 +21,7 @@ from app.core.security import (
     verify_password,
 )
 from app.core.sms import SmsError, normalize_iran_phone, sms_client
+from app.core.zarinpal import ZarinPalError, zarinpal_client
 from app.db.models import (
     AuthAuditEvent,
     Department,
@@ -67,6 +68,23 @@ def _normalize_email(email: str) -> str:
 def _normalize_phone(phone: str) -> str:
     # Canonical storage / redis key form for Iran mobiles.
     return normalize_iran_phone(phone)
+
+
+def _normalize_medical_council_number(value: str) -> str:
+    return "".join(ch for ch in value.strip() if ch.isalnum() or ch in {"-", "_"})
+
+
+def _signup_fallback_email(*, medical_council_number: str, phone: str) -> str:
+    normalized_mc = _normalize_medical_council_number(medical_council_number).lower()
+    normalized_phone = "".join(ch for ch in phone if ch.isdigit())
+    seed = normalized_mc or normalized_phone or new_opaque_token()[:8]
+    # Use a non-reserved domain — EmailStr rejects `.local` (special-use).
+    return f"mc-{seed}@users.tebnote.app"
+
+
+def _signup_fallback_password() -> str:
+    token = new_opaque_token()
+    return f"TebNote#{token[:10]}"
 
 
 def _generate_otp_code() -> str:
@@ -137,7 +155,8 @@ async def _store_and_send_otp(
     }
 
 
-async def _consume_otp(*, phone: str, code: str, purpose: str) -> str:
+async def _verify_otp(*, phone: str, code: str, purpose: str, consume: bool = True) -> str:
+    """Validate an OTP. When consume=False, leave the challenge so MFA can retry."""
     normalized = _normalize_phone(phone)
     key = f"otp:{purpose}:{normalized}"
     challenge = await get_json(key)
@@ -152,9 +171,14 @@ async def _consume_otp(*, phone: str, code: str, purpose: str) -> str:
         challenge["attempts"] = attempts + 1
         await set_json(key, challenge, ttl_seconds=settings.otp_ttl_seconds)
         raise AuthError("Incorrect code.", status_code=400)
-    await delete_key(key)
-    await publish_auth_event("otp.verified", {"phone": normalized, "purpose": purpose})
+    if consume:
+        await delete_key(key)
+        await publish_auth_event("otp.verified", {"phone": normalized, "purpose": purpose})
     return normalized
+
+
+async def _consume_otp(*, phone: str, code: str, purpose: str) -> str:
+    return await _verify_otp(phone=phone, code=code, purpose=purpose, consume=True)
 
 
 async def _audit(
@@ -230,10 +254,23 @@ def _pick_membership(user: User, membership_id: str | None) -> Membership:
         match = next((m for m in active if m.id == membership_id), None)
         if not match:
             raise AuthError("Membership not found or inactive.", status_code=400)
+        _assert_workplace_active(match)
         return match
     if not active:
         raise AuthError("No active workplace membership for this account.", status_code=403)
-    return active[0]
+    membership = active[0]
+    _assert_workplace_active(membership)
+    return membership
+
+
+def _assert_workplace_active(membership: Membership) -> None:
+    """Block login into sites that are still awaiting signup payment."""
+    workplace = membership.workplace
+    if workplace is not None and workplace.status != WorkplaceStatus.active:
+        raise AuthError(
+            "Complete payment to activate this site before signing in.",
+            status_code=403,
+        )
 
 
 async def _issue_tokens(
@@ -313,6 +350,69 @@ async def login(
         )
         await db.commit()
         raise AuthError("Invalid email or password.", status_code=401)
+
+    if user.status != MembershipStatus.active:
+        raise AuthError("Account is not active.", status_code=403)
+
+    if user.mfa_enabled:
+        if not mfa_code or not user.mfa_secret or not verify_totp(user.mfa_secret, mfa_code):
+            await _audit(
+                db,
+                event_type="login.mfa_failed",
+                user_id=user.id,
+                payload={},
+                ip_address=ip_address,
+            )
+            await db.commit()
+            raise AuthError("MFA code required or invalid.", status_code=401)
+
+    membership = _pick_membership(user, membership_id)
+    tokens = await _issue_tokens(
+        db,
+        user=user,
+        membership=membership,
+        user_agent=user_agent,
+        ip_address=ip_address,
+    )
+    await _audit(
+        db,
+        event_type="login.succeeded",
+        user_id=user.id,
+        payload={"membership_id": membership.id},
+        ip_address=ip_address,
+    )
+    await db.commit()
+    return tokens
+
+
+async def login_with_phone_password(
+    db: AsyncSession,
+    *,
+    phone: str,
+    password: str,
+    membership_id: str | None = None,
+    mfa_code: str | None = None,
+    ip_address: str | None = None,
+    user_agent: str | None = None,
+) -> TokenPair:
+    allowed = await rate_limit(
+        f"rl:login:{ip_address or 'unknown'}",
+        limit=settings.rate_limit_login_per_minute,
+    )
+    if not allowed:
+        raise AuthError("Too many login attempts. Try again later.", status_code=429)
+
+    user = await _load_user_by_phone(db, phone)
+    if not user or not verify_password(password, user.password_hash):
+        await _audit(
+            db,
+            event_type="login.failed",
+            user_id=user.id if user else None,
+            payload={"phone": _normalize_phone(phone)},
+            ip_address=ip_address,
+        )
+        await db.commit()
+        raise AuthError("Invalid phone or password.", status_code=401)
 
     if user.status != MembershipStatus.active:
         raise AuthError("Account is not active.", status_code=403)
@@ -458,7 +558,7 @@ async def request_password_reset(
     phone: str,
     ip_address: str | None = None,
 ) -> dict:
-    """Send password-reset OTP over SMS (Kavenegar). Always returns ok to avoid enumeration."""
+    """Send password-reset OTP over SMS (sms.ir). Always returns ok to avoid enumeration."""
     user = await _load_user_by_phone(db, phone)
     if not user:
         # Do not reveal whether the phone exists.
@@ -602,14 +702,12 @@ async def change_email(
     *,
     user_id: str,
     membership_id: str,
-    current_password: str,
     new_email: str,
 ) -> SessionUser:
+    """Signed-in users (phone OTP session) can add/update email without a password."""
     user = await _load_user_by_id(db, user_id)
     if not user:
         raise AuthError("Not authenticated.", status_code=401)
-    if not verify_password(current_password, user.password_hash):
-        raise AuthError("Current password is incorrect.", status_code=400)
     normalized = _normalize_email(new_email)
     if normalized == user.email.lower():
         raise AuthError("New email is the same as the current email.", status_code=400)
@@ -632,20 +730,18 @@ async def change_password(
     db: AsyncSession,
     *,
     user_id: str,
-    current_password: str,
     new_password: str,
 ) -> None:
+    """Signed-in users can set/replace password; no current password (OTP login first)."""
     user = await _load_user_by_id(db, user_id)
     if not user:
         raise AuthError("Not authenticated.", status_code=401)
-    if not verify_password(current_password, user.password_hash):
-        raise AuthError("Current password is incorrect.", status_code=400)
     if len(new_password) < settings.password_min_length:
         raise AuthError(
             f"New password must be at least {settings.password_min_length} characters.",
             status_code=400,
         )
-    if new_password == current_password:
+    if user.password_hash and verify_password(new_password, user.password_hash):
         raise AuthError("New password must be different from the current password.", status_code=400)
     user.password_hash = hash_password(new_password)
     revoked = await _revoke_all_refresh_tokens(db, user.id)
@@ -731,6 +827,9 @@ async def list_membership_options(db: AsyncSession, *, user_id: str) -> list[Mem
         if membership.status != MembershipStatus.active:
             continue
         workplace = membership.workplace
+        # Hide unpaid / inactive sites so the switcher cannot offer a 403 path.
+        if workplace is not None and workplace.status != WorkplaceStatus.active:
+            continue
         department = membership.department
         options.append(
             MembershipOption(
@@ -744,6 +843,7 @@ async def list_membership_options(db: AsyncSession, *, user_id: str) -> list[Mem
                 department_name=department.name if department else None,
                 roles=list(membership.roles),  # type: ignore[arg-type]
                 status=membership.status.value,
+                workplace_status=workplace.status.value if workplace else "inactive",  # type: ignore[arg-type]
             )
         )
     return options
@@ -760,6 +860,9 @@ async def list_my_workplaces(db: AsyncSession, *, user_id: str) -> list[Workplac
             continue
         wp = membership.workplace
         if not wp or wp.id in seen:
+            continue
+        # Match membership switcher: unpaid / inactive sites stay hidden.
+        if wp.status != WorkplaceStatus.active:
             continue
         seen.add(wp.id)
         out.append(
@@ -783,15 +886,23 @@ async def list_my_workplaces(db: AsyncSession, *, user_id: str) -> list[Workplac
 
 
 async def list_my_departments(
-    db: AsyncSession, *, workplace_id: str
+    db: AsyncSession,
+    *,
+    workplace_id: str,
+    department_id: str | None = None,
+    roles: list[str] | None = None,
 ) -> list[DepartmentOut]:
+    """Site-wide admin/owner (no membership department) see all departments.
+
+    Memberships with department_id only see that department.
+    """
     result = await db.execute(
         select(Department).where(
             Department.workplace_id == workplace_id,
             Department.status == WorkplaceStatus.active,
         )
     )
-    return [
+    out = [
         DepartmentOut(
             id=item.id,
             workplace_id=item.workplace_id,
@@ -801,10 +912,16 @@ async def list_my_departments(
         )
         for item in result.scalars().all()
     ]
+    role_set = {str(role).lower() for role in (roles or [])}
+    if "owner" in role_set:
+        return out
+    if department_id:
+        return [item for item in out if item.id == department_id]
+    return out
 
 
 async def send_otp(*, phone: str, ip_address: str | None = None) -> dict:
-    """Signup / generic phone verification OTP via Kavenegar."""
+    """Signup / generic phone verification OTP via sms.ir."""
     result = await _store_and_send_otp(
         phone=phone,
         purpose="verify",
@@ -820,6 +937,70 @@ async def verify_otp(*, phone: str, code: str) -> None:
         {"phone": normalized, "verified_at": datetime.now(UTC).isoformat()},
         ttl_seconds=1800,
     )
+
+
+async def send_login_otp(
+    db: AsyncSession,
+    *,
+    phone: str,
+    ip_address: str | None = None,
+) -> dict:
+    """Login OTP by phone for existing active accounts."""
+    user = await _load_user_by_phone(db, phone)
+    if not user or user.status != MembershipStatus.active:
+        raise AuthError("No active account found for this phone.", status_code=404)
+    result = await _store_and_send_otp(
+        phone=phone,
+        purpose="login",
+        ip_address=ip_address,
+    )
+    return result
+
+
+async def login_with_otp(
+    db: AsyncSession,
+    *,
+    phone: str,
+    code: str,
+    membership_id: str | None = None,
+    mfa_code: str | None = None,
+    ip_address: str | None = None,
+    user_agent: str | None = None,
+) -> TokenPair:
+    # Peek OTP first so a failed MFA step does not burn the SMS code.
+    normalized = await _verify_otp(phone=phone, code=code, purpose="login", consume=False)
+    user = await _load_user_by_phone(db, normalized)
+    if not user or user.status != MembershipStatus.active:
+        raise AuthError("Account is not active.", status_code=403)
+    if user.mfa_enabled:
+        if not mfa_code or not user.mfa_secret or not verify_totp(user.mfa_secret, mfa_code):
+            await _audit(
+                db,
+                event_type="login.mfa_failed",
+                user_id=user.id,
+                payload={"via": "otp"},
+                ip_address=ip_address,
+            )
+            await db.commit()
+            raise AuthError("MFA code required or invalid.", status_code=401)
+    await _consume_otp(phone=phone, code=code, purpose="login")
+    membership = _pick_membership(user, membership_id)
+    tokens = await _issue_tokens(
+        db,
+        user=user,
+        membership=membership,
+        user_agent=user_agent,
+        ip_address=ip_address,
+    )
+    await _audit(
+        db,
+        event_type="login.otp_succeeded",
+        user_id=user.id,
+        payload={"membership_id": membership.id},
+        ip_address=ip_address,
+    )
+    await db.commit()
+    return tokens
 
 
 async def create_invite(
@@ -849,7 +1030,12 @@ async def send_invite_sms(
     invite_token: str,
     invite_url: str | None = None,
 ) -> dict:
-    link = invite_url or f"/invite?token={invite_token}"
+    if invite_url:
+        link = invite_url
+    else:
+        origins = settings.cors_origin_list
+        path = f"/invite?token={invite_token}"
+        link = f"{origins[0].rstrip('/')}{path}" if origins else path
     message = f"TebNote invite: {link}"
     try:
         result = await sms_client.send_text(phone=phone, message=message)
@@ -867,7 +1053,9 @@ def list_plans() -> list[PlanOut]:
         PlanOut(
             id=plan["id"],
             name=plan["name"],
+            name_key=plan["name_key"],  # type: ignore[arg-type]
             price_monthly_usd=plan["price_monthly_usd"],
+            price_monthly_rial=int(plan.get("price_monthly_rial") or 0),
             user_limit=plan["user_limit"],
             department_limit=plan["department_limit"],
             template_limit=plan["template_limit"],
@@ -886,23 +1074,129 @@ async def _require_verified_phone(phone: str) -> str:
     return normalized
 
 
+async def _resume_unpaid_signup(
+    db: AsyncSession,
+    *,
+    user: User,
+    plan_id: str,
+    ip_address: str | None = None,
+) -> SignupRegisterResponse | None:
+    """Re-issue checkout when the same phone retries Pay before completing payment."""
+    result = await db.execute(
+        select(SignupRequest)
+        .where(
+            SignupRequest.user_id == user.id,
+            SignupRequest.payment_status == SignupPaymentStatus.awaiting_payment,
+        )
+        .order_by(SignupRequest.created_at.desc())
+    )
+    signup = result.scalars().first()
+    if signup is None:
+        return None
+
+    plan = get_plan(plan_id) or get_plan(signup.plan.value if signup.plan else "starter")
+    if plan is None:
+        return None
+    effective_plan_id = str(plan["id"])
+    amount_rial = plan_amount_rial(effective_plan_id)
+    checkout_id = signup.checkout_id or new_id("chk")
+    signup.checkout_id = checkout_id
+    if is_plan_id(effective_plan_id):
+        signup.plan = SitePlan(effective_plan_id)
+
+    try:
+        zp = await zarinpal_client.request_payment(
+            amount_rial=amount_rial,
+            description=f"TebNote {effective_plan_id} signup — {signup.organization}",
+            callback_url=settings.zarinpal_signup_callback_url,
+            email=signup.email,
+            mobile=signup.phone,
+            metadata={
+                "signup_id": signup.id,
+                "checkout_id": checkout_id,
+                "plan": effective_plan_id,
+            },
+        )
+    except ZarinPalError as exc:
+        raise AuthError(exc.message, status_code=exc.status_code) from exc
+
+    authority = str(zp["authority"])
+    payment_url = str(zp["payment_url"])
+    demo = bool(zp.get("demo"))
+    await set_json(
+        f"checkout:{checkout_id}",
+        {
+            "signup_id": signup.id,
+            "plan_id": effective_plan_id,
+            "amount_usd": plan["price_monthly_usd"],
+            "amount_rial": amount_rial,
+            "email": signup.email,
+            "authority": authority,
+            "payment_url": payment_url,
+            "demo": demo,
+            "verified": False,
+        },
+        ttl_seconds=60 * 60 * 24,
+    )
+    await set_json(
+        f"checkout_authority:{authority}",
+        {"checkout_id": checkout_id, "signup_id": signup.id},
+        ttl_seconds=60 * 60 * 24,
+    )
+    await _audit(
+        db,
+        event_type="signup.checkout_resumed",
+        user_id=user.id,
+        payload={
+            "signup_id": signup.id,
+            "checkout_id": checkout_id,
+            "plan_id": effective_plan_id,
+            "authority": authority,
+            "demo": demo,
+        },
+        ip_address=ip_address,
+    )
+    await db.commit()
+    return SignupRegisterResponse(
+        signup_id=signup.id,
+        payment_status="awaiting_payment",
+        user_id=user.id,
+        workplace_id=signup.workplace_id or "",
+        checkout=CheckoutSession(
+            checkout_id=checkout_id,
+            client_secret=f"sms_checkout_{checkout_id}",
+            amount_usd=plan["price_monthly_usd"],
+            amount_rial=amount_rial,
+            plan_id=effective_plan_id,  # type: ignore[arg-type]
+            payment_url=payment_url,
+            authority=authority,
+            demo=demo,
+        ),
+    )
+
+
 async def signup_register(
     db: AsyncSession,
     *,
     full_name: str,
-    email: str,
+    medical_council_number: str,
+    email: str | None,
     phone: str,
-    password: str,
+    password: str | None,
     organization: str,
     org_type: str,
     plan_id: str,
     city: str | None = None,
     country: str | None = None,
+    accepted_terms: bool = False,
     preferred_language: str = "en",
     ip_address: str | None = None,
     user_agent: str | None = None,
 ) -> SignupRegisterResponse:
-    if len(password) < settings.password_min_length:
+    if not accepted_terms:
+        raise AuthError("You must accept the Terms and Conditions to sign up.", status_code=400)
+    effective_password = password or _signup_fallback_password()
+    if len(effective_password) < settings.password_min_length:
         raise AuthError(
             f"Password must be at least {settings.password_min_length} characters.",
             status_code=400,
@@ -913,11 +1207,31 @@ async def signup_register(
     assert plan is not None
 
     normalized_phone = await _require_verified_phone(phone)
-    normalized_email = _normalize_email(str(email))
+    normalized_medical_council_number = _normalize_medical_council_number(medical_council_number)
+    if len(normalized_medical_council_number) < 3:
+        raise AuthError("Medical council number is required.", status_code=400)
+    normalized_email = _normalize_email(str(email)) if email else _signup_fallback_email(
+        medical_council_number=normalized_medical_council_number,
+        phone=normalized_phone,
+    )
 
     if await _load_user_by_email(db, normalized_email):
-        raise AuthError("That email is already in use.", status_code=409)
-    if await _load_user_by_phone(db, normalized_phone):
+        normalized_email = _signup_fallback_email(
+            medical_council_number=f"{normalized_medical_council_number}-{new_opaque_token()[:6]}",
+            phone=normalized_phone,
+        )
+        if await _load_user_by_email(db, normalized_email):
+            raise AuthError("Could not allocate a unique account email.", status_code=409)
+    existing_phone_user = await _load_user_by_phone(db, normalized_phone)
+    if existing_phone_user:
+        resumed = await _resume_unpaid_signup(
+            db,
+            user=existing_phone_user,
+            plan_id=plan_id,
+            ip_address=ip_address,
+        )
+        if resumed is not None:
+            return resumed
         raise AuthError("That phone is already in use.", status_code=409)
 
     wp_type = WorkplaceType.hospital if org_type == "hospital" else WorkplaceType.clinic
@@ -959,10 +1273,11 @@ async def signup_register(
             id=user_id,
             email=normalized_email,
             phone=normalized_phone,
+            medical_council_number=normalized_medical_council_number,
             display_name=full_name.strip(),
             preferred_language=lang,
             status=MembershipStatus.active,
-            password_hash=hash_password(password),
+            password_hash=hash_password(effective_password),
         )
     )
     db.add(
@@ -982,12 +1297,14 @@ async def signup_register(
         SignupRequest(
             id=signup_id,
             full_name=full_name.strip(),
+            medical_council_number=normalized_medical_council_number,
             email=normalized_email,
             phone=normalized_phone,
             organization=organization.strip(),
             org_type=org_type,
             city=city,
             country=country,
+            accepted_terms=True,
             plan=site_plan,
             payment_status=SignupPaymentStatus.awaiting_payment,
             checkout_id=checkout_id,
@@ -997,14 +1314,41 @@ async def signup_register(
         )
     )
 
+    amount_rial = plan_amount_rial(plan_id)
+    try:
+        zp = await zarinpal_client.request_payment(
+            amount_rial=amount_rial,
+            description=f"TebNote {plan_id} signup — {organization.strip()}",
+            callback_url=settings.zarinpal_signup_callback_url,
+            email=normalized_email,
+            mobile=normalized_phone,
+            metadata={"signup_id": signup_id, "checkout_id": checkout_id, "plan": plan_id},
+        )
+    except ZarinPalError as exc:
+        raise AuthError(exc.message, status_code=exc.status_code) from exc
+
+    authority = str(zp["authority"])
+    payment_url = str(zp["payment_url"])
+    demo = bool(zp.get("demo"))
+
     await set_json(
         f"checkout:{checkout_id}",
         {
             "signup_id": signup_id,
             "plan_id": plan_id,
             "amount_usd": plan["price_monthly_usd"],
+            "amount_rial": amount_rial,
             "email": normalized_email,
+            "authority": authority,
+            "payment_url": payment_url,
+            "demo": demo,
+            "verified": False,
         },
+        ttl_seconds=60 * 60 * 24,
+    )
+    await set_json(
+        f"checkout_authority:{authority}",
+        {"checkout_id": checkout_id, "signup_id": signup_id},
         ttl_seconds=60 * 60 * 24,
     )
     await delete_key(f"otp_verified:{normalized_phone}")
@@ -1017,6 +1361,8 @@ async def signup_register(
             "signup_id": signup_id,
             "plan_id": plan_id,
             "workplace_id": workplace_id,
+            "authority": authority,
+            "demo": demo,
         },
         ip_address=ip_address,
     )
@@ -1032,9 +1378,66 @@ async def signup_register(
             checkout_id=checkout_id,
             client_secret=f"sms_checkout_{checkout_id}",
             amount_usd=plan["price_monthly_usd"],
+            amount_rial=amount_rial,
             plan_id=plan_id,  # type: ignore[arg-type]
+            payment_url=payment_url,
+            authority=authority,
+            demo=demo,
         ),
     )
+
+
+async def _activate_paid_signup(
+    db: AsyncSession,
+    *,
+    signup: SignupRequest,
+    checkout_id: str,
+    authority: str | None,
+    ip_address: str | None = None,
+    user_agent: str | None = None,
+    issue_tokens: bool = True,
+) -> TokenPair | None:
+    workplace = await db.get(Workplace, signup.workplace_id)
+    if workplace:
+        workplace.status = WorkplaceStatus.active
+        workplace.subscription_status = "active"
+        workplace.subscription_last_payment_at = datetime.now(UTC)
+        if workplace.subscription_period_ends_at is None:
+            workplace.subscription_period_ends_at = datetime.now(UTC) + timedelta(days=30)
+
+    signup.payment_status = SignupPaymentStatus.paid
+    signup.paid_at = datetime.now(UTC)
+    await delete_key(f"checkout:{checkout_id}")
+    if authority:
+        await delete_key(f"checkout_authority:{authority}")
+
+    user = await _load_user_by_id(db, signup.user_id or "")
+    if not user:
+        raise AuthError("Signup user missing.", status_code=500)
+    membership = _pick_membership(user, signup.membership_id)
+
+    tokens = None
+    if issue_tokens:
+        tokens = await _issue_tokens(
+            db,
+            user=user,
+            membership=membership,
+            ip_address=ip_address,
+            user_agent=user_agent,
+        )
+    await _audit(
+        db,
+        event_type="signup.paid",
+        user_id=user.id,
+        payload={
+            "signup_id": signup.id,
+            "checkout_id": checkout_id,
+            "authority": authority,
+        },
+        ip_address=ip_address,
+    )
+    await db.commit()
+    return tokens
 
 
 async def signup_confirm_payment(
@@ -1042,6 +1445,7 @@ async def signup_confirm_payment(
     *,
     signup_id: str,
     checkout_id: str,
+    authority: str | None = None,
     ip_address: str | None = None,
     user_agent: str | None = None,
 ) -> TokenPair:
@@ -1067,47 +1471,108 @@ async def signup_confirm_payment(
     if not checkout or checkout.get("signup_id") != signup_id:
         raise AuthError("Checkout expired or invalid.", status_code=400)
 
-    workplace = await db.get(Workplace, signup.workplace_id)
-    if workplace:
-        workplace.status = WorkplaceStatus.active
+    stored_authority = authority or checkout.get("authority")
+    if not stored_authority:
+        raise AuthError("Missing payment authority.", status_code=400)
+    if checkout.get("authority") and stored_authority != checkout.get("authority"):
+        raise AuthError("Payment authority mismatch.", status_code=400)
 
-    signup.payment_status = SignupPaymentStatus.paid
-    signup.paid_at = datetime.now(UTC)
-    await delete_key(f"checkout:{checkout_id}")
+    amount_rial = int(checkout.get("amount_rial") or plan_amount_rial(checkout.get("plan_id") or "starter"))
+    try:
+        verified = await zarinpal_client.verify_payment(
+            authority=str(stored_authority),
+            amount_rial=amount_rial,
+        )
+    except ZarinPalError as exc:
+        raise AuthError(exc.message, status_code=exc.status_code) from exc
+    if not verified.get("ok"):
+        raise AuthError("Payment verification failed.", status_code=400)
 
-    user = await _load_user_by_id(db, signup.user_id or "")
-    if not user:
-        raise AuthError("Signup user missing.", status_code=500)
-    membership = _pick_membership(user, signup.membership_id)
-
-    tokens = await _issue_tokens(
+    tokens = await _activate_paid_signup(
         db,
-        user=user,
-        membership=membership,
+        signup=signup,
+        checkout_id=checkout_id,
+        authority=str(stored_authority),
         ip_address=ip_address,
         user_agent=user_agent,
+        issue_tokens=True,
     )
-    await _audit(
-        db,
-        event_type="signup.paid",
-        user_id=user.id,
-        payload={"signup_id": signup_id, "checkout_id": checkout_id},
-        ip_address=ip_address,
-    )
-    await db.commit()
+    assert tokens is not None
     return tokens
+
+
+async def signup_zarinpal_callback(
+    db: AsyncSession,
+    *,
+    authority: str,
+    gateway_status: str | None = "OK",
+) -> dict:
+    """Browser return from ZarinPal after signup checkout."""
+    mapping = await get_json(f"checkout_authority:{authority}")
+    if not mapping:
+        raise AuthError("Unknown payment authority.", status_code=404)
+    checkout_id = str(mapping["checkout_id"])
+    signup_id = str(mapping["signup_id"])
+
+    result = await db.execute(select(SignupRequest).where(SignupRequest.id == signup_id))
+    signup = result.scalar_one_or_none()
+    if not signup:
+        raise AuthError("Signup not found.", status_code=404)
+
+    if signup.payment_status == SignupPaymentStatus.paid:
+        return {
+            "ok": True,
+            "signup_id": signup_id,
+            "checkout_id": checkout_id,
+            "demo": authority.startswith("DEMO"),
+            "already_paid": True,
+        }
+
+    if gateway_status and gateway_status.upper() == "NOK":
+        raise AuthError("Payment canceled by user.", status_code=400)
+
+    checkout = await get_json(f"checkout:{checkout_id}")
+    if not checkout or checkout.get("signup_id") != signup_id:
+        raise AuthError("Checkout expired or invalid.", status_code=400)
+
+    amount_rial = int(checkout.get("amount_rial") or plan_amount_rial(checkout.get("plan_id") or "starter"))
+    try:
+        verified = await zarinpal_client.verify_payment(
+            authority=authority,
+            amount_rial=amount_rial,
+        )
+    except ZarinPalError as exc:
+        raise AuthError(exc.message, status_code=exc.status_code) from exc
+
+    await _activate_paid_signup(
+        db,
+        signup=signup,
+        checkout_id=checkout_id,
+        authority=authority,
+        issue_tokens=False,
+    )
+    return {
+        "ok": True,
+        "signup_id": signup_id,
+        "checkout_id": checkout_id,
+        "ref_id": verified.get("ref_id"),
+        "demo": bool(verified.get("demo")),
+        "already_paid": False,
+    }
 
 
 def _signup_out(item: SignupRequest) -> SignupOut:
     return SignupOut(
         id=item.id,
         full_name=item.full_name,
+        medical_council_number=item.medical_council_number,
         email=item.email,
         phone=item.phone,
         organization=item.organization,
         org_type=item.org_type,
         city=item.city,
         country=item.country,
+        accepted_terms=bool(item.accepted_terms),
         plan=item.plan.value,  # type: ignore[arg-type]
         payment_status=item.payment_status.value,  # type: ignore[arg-type]
         checkout_id=item.checkout_id,

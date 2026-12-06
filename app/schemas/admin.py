@@ -36,9 +36,11 @@ class UserAccountOut(CamelModel):
 
 
 class CreateUserRequest(CamelModel):
-    email: EmailStr
+    # Optional — product sign-in is phone; backend synthesizes an internal email if omitted.
+    email: EmailStr | None = None
     display_name: str = Field(min_length=1, max_length=255)
-    phone: str | None = Field(default=None, min_length=8, max_length=32)
+    # Required — product sign-in is phone OTP or phone+password.
+    phone: str = Field(min_length=8, max_length=32)
     password: str | None = Field(default=None, min_length=8, max_length=128)
     preferred_language: Language = "en"
     roles: list[Role] = Field(min_length=1)

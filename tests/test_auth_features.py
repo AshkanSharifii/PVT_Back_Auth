@@ -97,12 +97,14 @@ async def _signup_user(client: AsyncClient) -> tuple[str, str, str]:
         "/api/v1/auth/signup/register",
         json={
             "fullName": "Iso User",
+            "medicalCouncilNumber": f"MC-{suffix}",
             "email": email,
             "phone": phone,
             "password": "secret12",
             "organization": f"Iso Org {suffix}",
             "orgType": "clinic",
             "planId": "starter",
+            "acceptedTerms": True,
         },
     )
     assert registered.status_code == 200, registered.text
@@ -124,7 +126,7 @@ async def test_password_change_and_logout_all(client: AsyncClient):
     changed = await client.post(
         "/api/v1/auth/password/change",
         headers=headers,
-        json={"currentPassword": "secret12", "newPassword": new_password},
+        json={"newPassword": new_password},
     )
     assert changed.status_code == 200, changed.text
 
@@ -183,12 +185,14 @@ async def test_change_email_roundtrip(client: AsyncClient):
         "/api/v1/auth/signup/register",
         json={
             "fullName": "Mail User",
+            "medicalCouncilNumber": f"MC-{suffix}",
             "email": email,
             "phone": phone,
             "password": "secret12",
             "organization": f"Mail Org {suffix}",
             "orgType": "clinic",
             "planId": "starter",
+            "acceptedTerms": True,
         },
     )
     assert registered.status_code == 200, registered.text
@@ -204,7 +208,7 @@ async def test_change_email_roundtrip(client: AsyncClient):
     changed = await client.post(
         "/api/v1/auth/email/change",
         headers=headers,
-        json={"currentPassword": "secret12", "newEmail": new_email},
+        json={"newEmail": new_email},
     )
     assert changed.status_code == 200, changed.text
     assert changed.json()["email"] == new_email
@@ -298,16 +302,34 @@ async def test_signup_register_payment_end_to_end(client: AsyncClient):
     assert plans.status_code == 200
     assert len(plans.json()) == 3
 
-    registered = await client.post(
+    rejected = await client.post(
         "/api/v1/auth/signup/register",
         json={
             "fullName": "Clinic Admin",
+            "medicalCouncilNumber": f"MC-{suffix}",
             "email": email,
             "phone": phone,
             "password": "secret12",
             "organization": f"Clinic {suffix}",
             "orgType": "clinic",
             "planId": "starter",
+            "acceptedTerms": False,
+        },
+    )
+    assert rejected.status_code == 400, rejected.text
+
+    registered = await client.post(
+        "/api/v1/auth/signup/register",
+        json={
+            "fullName": "Clinic Admin",
+            "medicalCouncilNumber": f"MC-{suffix}",
+            "email": email,
+            "phone": phone,
+            "password": "secret12",
+            "organization": f"Clinic {suffix}",
+            "orgType": "clinic",
+            "planId": "starter",
+            "acceptedTerms": True,
         },
     )
     assert registered.status_code == 200, registered.text

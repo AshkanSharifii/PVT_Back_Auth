@@ -89,8 +89,6 @@ async def zarinpal_callback(
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
     front = settings.cors_origin_list[0] if settings.cors_origin_list else "http://localhost:3000"
-    if result.demo or settings.app_env != "production":
-        return result
     return RedirectResponse(
         url=f"{front}/admin/subscription?paid=1&ref={result.ref_id or ''}",
         status_code=302,

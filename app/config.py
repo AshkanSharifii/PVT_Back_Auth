@@ -54,22 +54,71 @@ class Settings(BaseSettings):
     # Require MFA for admin/owner logins once enabled on the account.
     mfa_issuer: str = "TebNote"
 
-    # --- Kavenegar SMS (fill API key yourself) ---
-    kavenegar_api_key: str = ""
-    kavenegar_sender: str = ""
-    kavenegar_otp_template: str = ""
-    kavenegar_otp_message_template: str = "TebNote code: {code}"
-    kavenegar_timeout_seconds: float = 15.0
-    # SMS template when admin creates a user with password delivery.
-    kavenegar_credentials_message_template: str = (
-        "TebNote access\nEmail: {email}\nPassword: {password}\nLogin and change your password."
+    # Nested local vtt clinical API (mounted under clinical_prefix).
+    clinical_enabled: bool = True
+    clinical_prefix: str = "/clinical"
+    # Sync SQLAlchemy URL for clinical persistence (psycopg). Empty → in-memory (dev only).
+    clinical_database_url: str = (
+        "postgresql+psycopg://pvt:pvt@127.0.0.1:5432/pvt_clinical"
+    )
+    # SQLite path for transcript review store (relative to nested vtt/ unless absolute).
+    clinical_review_db: str = "cloud-data/reviews.sqlite3"
+    # Allow X-Tenant-ID / X-Actor-ID / X-Roles headers when DEBUG (local only).
+    clinical_dev_auth: bool = False
+    # Fail closed when clinical DB init fails (recommended outside pure local demos).
+    clinical_require_database: bool = True
+    # Process recordings via Redis worker (true) or inline HTTP (false).
+    clinical_async_process: bool = True
+    clinical_job_queue_name: str = "vtt:recording-jobs"
+    # Object store: local | s3
+    clinical_object_store: str = "local"
+    clinical_s3_bucket: str = ""
+    clinical_s3_region: str = "us-east-1"
+    clinical_s3_endpoint_url: str = ""
+    clinical_s3_access_key: str = ""
+    clinical_s3_secret_key: str = ""
+    # Malware scanner: synthetic | required | clamav
+    clinical_malware_scanner: str = "synthetic"
+    clinical_clamav_host: str = "127.0.0.1"
+    clinical_clamav_port: int = 3310
+    clinical_clamav_socket: str = ""
+    # Delivery folder for local/network archive connector.
+    clinical_delivery_root: str = "cloud-data/delivery"
+    # Optional SMTP for document email connector.
+    clinical_smtp_host: str = ""
+    clinical_smtp_port: int = 587
+    clinical_smtp_username: str = ""
+    clinical_smtp_password: str = ""
+    clinical_smtp_sender: str = ""
+    clinical_smtp_use_tls: bool = True
+
+    # --- sms.ir SMS ---
+    sms_ir_api_key: str = ""
+    # Required for OTP verify: numeric template id from sms.ir panel (ارسال سریع).
+    sms_ir_otp_template_id: int | None = None
+    # Placeholder name inside the OTP template (without #), usually Code.
+    sms_ir_otp_parameter_name: str = "Code"
+    # Fallback plain OTP text when using bulk (needs line number).
+    sms_ir_otp_message_template: str = "TebNote code: {code}"
+    # Dedicated/line number for bulk SMS (credentials, invites). Digits only.
+    sms_ir_line_number: str = ""
+    sms_ir_timeout_seconds: float = 15.0
+    # SMS when admin creates a user (phone placeholders: {phone}, {password}).
+    sms_ir_credentials_message_template: str = (
+        "Your TebNote account was created.\nPhone: {phone}\nPassword: {password}\nSign in and change your password."
     )
 
-    # --- ZarinPal subscription payments (fill merchant id yourself) ---
+    # --- ZarinPal subscription + signup payments (fill merchant id yourself) ---
     zarinpal_merchant_id: str = ""
     zarinpal_sandbox: bool = True
     zarinpal_callback_url: str = "http://127.0.0.1:8000/api/v1/subscriptions/zarinpal/callback"
+    zarinpal_signup_callback_url: str = (
+        "http://127.0.0.1:8000/api/v1/auth/signup/payment/zarinpal/callback"
+    )
     zarinpal_currency: str = "IRR"  # IRR (rial) or IRT (toman)
+    # Where ZarinPal redirects the browser after signup payment (front success page).
+    zarinpal_signup_success_url: str = "http://127.0.0.1:3000/register/payment?paid=1"
+    zarinpal_signup_failure_url: str = "http://127.0.0.1:3000/register/payment?paid=0"
 
     @property
     def is_production(self) -> bool:
@@ -85,7 +134,12 @@ class Settings(BaseSettings):
 
     @property
     def sms_live(self) -> bool:
-        return bool(self.kavenegar_api_key.strip())
+        """Live SMS when API key and a send path (OTP template or line) are set."""
+        if not self.sms_ir_api_key.strip():
+            return False
+        if self.sms_ir_otp_template_id:
+            return True
+        return bool(str(self.sms_ir_line_number or "").strip())
 
     @property
     def zarinpal_live(self) -> bool:
@@ -111,7 +165,11 @@ class Settings(BaseSettings):
 
     @property
     def allow_otp_demo(self) -> bool:
-        """Never expose demo OTP codes in production or when SMS is live."""
+        """Local signup uses the fixed demo code until a real OTP template is live.
+
+        Production never returns a demo code. A configured sms.ir template also
+        disables it so real SMS codes are not leaked on screen.
+        """
         if self.is_production or self.sms_live:
             return False
         return self.otp_demo_mode
@@ -146,6 +204,13 @@ class Settings(BaseSettings):
         if normalized not in {"lax", "strict", "none"}:
             raise ValueError("COOKIE_SAMESITE must be lax, strict, or none.")
         return normalized
+
+    @field_validator("sms_ir_otp_template_id", mode="before")
+    @classmethod
+    def empty_template_id(cls, value: object) -> object:
+        if value is None or value == "":
+            return None
+        return value
 
 
 @lru_cache

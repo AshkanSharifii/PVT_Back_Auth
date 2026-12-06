@@ -49,19 +49,16 @@ async def test_admin_create_user_sends_credentials_sms_demo():
             "/api/v1/admin/users",
             headers={"Authorization": f"Bearer {token}"},
             json={
-                "email": f"nurse_{suffix}@example.com",
                 "displayName": "New Nurse",
                 "phone": f"+98912{int(suffix, 16) % 10_000_000:07d}",
-                "password": "TempPass99",
                 "roles": ["staff"],
                 "workplaceId": "wp-clinic-a",
                 "departmentId": "dept-records",
-                "delivery": "password",
             },
         )
         assert created.status_code == 200, created.text
         body = created.json()
-        assert body["email"] == f"nurse_{suffix}@example.com"
+        assert "912" in (body.get("phone") or "")
         assert body["credentialsSmsSent"] is True
         assert any(m["roles"] == ["staff"] for m in body["memberships"])
 

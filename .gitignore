@@ -13,3 +13,9 @@ dist/
 build/
 *.log
 .DS_Store
+
+# Nested local vtt checkout (own .git). Do not publish via Back_Auth.
+/vtt/
+
+# Local PDF/A toolchain (Ghostscript ICC copy, fonts, veraPDF install).
+/tools/pdfa/

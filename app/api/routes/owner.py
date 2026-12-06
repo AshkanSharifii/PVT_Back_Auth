@@ -4,8 +4,13 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db
-from app.dependencies import AuthContext, require_roles
-from app.schemas.owner import ImpersonationStartRequest, SetTwoFactorRequest, SiteInviteCreateRequest
+from app.dependencies import AuthContext, get_current_auth, require_roles
+from app.schemas.owner import (
+    ImpersonationStartRequest,
+    PlanDefinitionUpdateRequest,
+    SetTwoFactorRequest,
+    SiteInviteCreateRequest,
+)
 from app.services import admin_service, owner_service
 from app.services.admin_service import AdminError
 from app.services.owner_service import OwnerError
@@ -20,6 +25,21 @@ def _raise_owner(exc: OwnerError | AdminError) -> None:
 @router.get("/plans")
 async def plans(_: AuthContext = Depends(require_roles("owner"))):
     return owner_service.list_plan_definitions()
+
+
+@router.patch("/plans/{plan_id}")
+async def update_plan(
+    plan_id: str,
+    payload: PlanDefinitionUpdateRequest,
+    _: AuthContext = Depends(require_roles("owner")),
+):
+    patch = payload.model_dump(exclude_none=True)
+    if not patch:
+        raise HTTPException(status_code=400, detail="No plan fields to update.")
+    try:
+        return await owner_service.update_plan_definition(plan_id, patch)
+    except OwnerError as exc:
+        _raise_owner(exc)
 
 
 @router.get("/health")
@@ -168,13 +188,16 @@ async def set_two_factor(
     db: AsyncSession = Depends(get_db),
 ):
     try:
-        return await owner_service.set_two_factor_enabled(db, auth, payload.enabled)
+        return await owner_service.set_two_factor_enabled(
+            db, auth, payload.enabled, code=payload.code
+        )
     except OwnerError as exc:
         _raise_owner(exc)
 
 
 @router.get("/impersonation")
-async def get_impersonation(auth: AuthContext = Depends(require_roles("owner"))):
+async def get_impersonation(auth: AuthContext = Depends(get_current_auth)):
+    # Allow target JWT after start — service resolves by owner or target index.
     return await owner_service.get_impersonation(auth)
 
 
@@ -198,9 +221,10 @@ async def start_impersonation(
 
 @router.post("/impersonation/end")
 async def end_impersonation(
-    auth: AuthContext = Depends(require_roles("owner")),
+    auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_db),
 ):
+    # End must work with the swapped target JWT (not owner role).
     try:
         return await owner_service.end_impersonation(db, auth)
     except OwnerError as exc:

@@ -133,6 +133,7 @@ class User(Base):
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     email: Mapped[str] = mapped_column(String(255), unique=True, nullable=False, index=True)
     phone: Mapped[str | None] = mapped_column(String(32), unique=True, nullable=True)
+    medical_council_number: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     display_name: Mapped[str] = mapped_column(String(255), nullable=False)
     preferred_language: Mapped[Language] = mapped_column(
         Enum(Language), nullable=False, default=Language.en
@@ -294,12 +295,14 @@ class SignupRequest(Base):
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     full_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    medical_council_number: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     email: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
     phone: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     organization: Mapped[str] = mapped_column(String(255), nullable=False)
     org_type: Mapped[str] = mapped_column(String(32), nullable=False, default="clinic")
     city: Mapped[str | None] = mapped_column(String(128), nullable=True)
     country: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    accepted_terms: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     plan: Mapped[SitePlan] = mapped_column(Enum(SitePlan), nullable=False)
     payment_status: Mapped[SignupPaymentStatus] = mapped_column(
         Enum(SignupPaymentStatus),

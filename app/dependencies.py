@@ -11,7 +11,7 @@ from sqlalchemy.orm import selectinload
 
 from app.core.permissions import has_any_role, has_permission, permissions_for_roles
 from app.core.security import decode_access_token
-from app.db.models import Membership, MembershipStatus, User
+from app.db.models import Membership, MembershipStatus, User, WorkplaceStatus
 from app.db.session import get_db
 from app.services import auth_service
 
@@ -27,6 +27,7 @@ class AuthContext:
     permissions: list[str] = field(default_factory=list)
     workplace_id: str = ""
     tenant_id: str = ""
+    department_id: str | None = None
     email: str = ""
     display_name: str = ""
 
@@ -71,6 +72,13 @@ async def get_current_auth(
             detail="Membership inactive or not found.",
         )
 
+    workplace = membership.workplace
+    if workplace is not None and workplace.status != WorkplaceStatus.active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Workplace is inactive.",
+        )
+
     roles = list(membership.roles or [])
     return AuthContext(
         user_id=user.id,
@@ -80,6 +88,7 @@ async def get_current_auth(
         permissions=permissions_for_roles(roles),
         workplace_id=membership.workplace_id,
         tenant_id=membership.workplace.tenant_id if membership.workplace else "",
+        department_id=membership.department_id,
         email=user.email,
         display_name=user.display_name,
     )

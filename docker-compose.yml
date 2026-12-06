@@ -9,6 +9,7 @@ services:
       - "5432:5432"
     volumes:
       - pvt_auth_pg:/var/lib/postgresql/data
+      - ./docker/postgres-init:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U pvt -d pvt_auth"]
       interval: 5s
@@ -57,6 +58,17 @@ services:
       KAFKA_ENABLED: "true"
       SEED_ON_STARTUP: "true"
       CORS_ORIGINS: http://localhost:3000,http://127.0.0.1:3000
+      CLINICAL_ENABLED: "true"
+      CLINICAL_PREFIX: /clinical
+      CLINICAL_DATABASE_URL: postgresql+psycopg://pvt:pvt@postgres:5432/pvt_clinical
+      CLINICAL_REVIEW_DB: cloud-data/reviews.sqlite3
+      VTT_DATABASE_URL: postgresql+psycopg://pvt:pvt@postgres:5432/pvt_clinical
+      # Transcription / PDF/A (keys left empty on purpose)
+      GAPGPT_BASE_URL: https://api.gapgpt.app/v1
+      VTT_APPROVED_FONT_DIR: /app/tools/pdfa/fonts
+      VTT_GHOSTSCRIPT: /usr/bin/gs
+      VTT_VERAPDF: /app/tools/pdfa/verapdf/verapdf
+      VTT_PDFA_ICC_PROFILE: /app/tools/pdfa/icc/srgb.icc
     depends_on:
       postgres:
         condition: service_healthy
@@ -66,6 +78,38 @@ services:
         condition: service_started
     volumes:
       - ./app:/app/app
+      - ./vtt:/app/vtt
+      - ./tools/pdfa:/app/tools/pdfa
+      - ./scripts:/app/scripts
+
+  recording-worker:
+    build: .
+    command: ["python", "scripts/run_recording_worker.py"]
+    env_file:
+      - .env.example
+    environment:
+      DATABASE_URL: postgresql+asyncpg://pvt:pvt@postgres:5432/pvt_auth
+      REDIS_URL: redis://redis:6379/0
+      CLINICAL_ENABLED: "true"
+      CLINICAL_ASYNC_PROCESS: "true"
+      CLINICAL_DATABASE_URL: postgresql+psycopg://pvt:pvt@postgres:5432/pvt_clinical
+      VTT_DATABASE_URL: postgresql+psycopg://pvt:pvt@postgres:5432/pvt_clinical
+      VTT_APPROVED_FONT_DIR: /app/tools/pdfa/fonts
+      VTT_GHOSTSCRIPT: /usr/bin/gs
+      VTT_VERAPDF: /app/tools/pdfa/verapdf/verapdf
+      VTT_PDFA_ICC_PROFILE: /app/tools/pdfa/icc/srgb.icc
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      api:
+        condition: service_started
+    volumes:
+      - ./app:/app/app
+      - ./vtt:/app/vtt
+      - ./tools/pdfa:/app/tools/pdfa
+      - ./scripts:/app/scripts
 
 volumes:
   pvt_auth_pg:

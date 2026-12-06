@@ -1,11 +1,17 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Header, Request, Response
+from fastapi import APIRouter, Depends, Header, Query, Request, Response
+from fastapi.responses import RedirectResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.core.cookies import clear_refresh_cookie, set_refresh_cookie
-from app.dependencies import AuthContext, get_current_auth, raise_auth_error
+from app.dependencies import (
+    AuthContext,
+    get_current_auth,
+    raise_auth_error,
+    require_permission,
+)
 from app.db.session import get_db
 from app.schemas.auth import (
     AcceptInviteRequest,
@@ -13,7 +19,9 @@ from app.schemas.auth import (
     ChangePasswordRequest,
     DepartmentOut,
     LoginRequest,
+    PhoneLoginRequest,
     LogoutAllResponse,
+    LoginOtpVerifyRequest,
     MembershipOption,
     MfaCodeRequest,
     MfaDisableRequest,
@@ -68,6 +76,31 @@ async def login(
         tokens = await auth_service.login(
             db,
             email=body.email,
+            password=body.password,
+            membership_id=body.membership_id,
+            mfa_code=body.mfa_code,
+            ip_address=_ip(request, x_forwarded_for),
+            user_agent=request.headers.get("user-agent"),
+        )
+        set_refresh_cookie(response, tokens.refresh_token)
+        return tokens
+    except auth_service.AuthError as exc:
+        raise_auth_error(exc)
+        raise
+
+
+@router.post("/login/phone", response_model=TokenPair)
+async def login_phone(
+    body: PhoneLoginRequest,
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+    x_forwarded_for: str | None = Header(default=None),
+) -> TokenPair:
+    try:
+        tokens = await auth_service.login_with_phone_password(
+            db,
+            phone=body.phone,
             password=body.password,
             membership_id=body.membership_id,
             mfa_code=body.mfa_code,
@@ -256,7 +289,6 @@ async def change_email(
             db,
             user_id=auth.user_id,
             membership_id=auth.membership_id,
-            current_password=body.current_password,
             new_email=str(body.new_email),
         )
     except auth_service.AuthError as exc:
@@ -273,7 +305,6 @@ async def change_password(
         await auth_service.change_password(
             db,
             user_id=auth.user_id,
-            current_password=body.current_password,
             new_password=body.new_password,
         )
         return OkResponse()
@@ -309,7 +340,12 @@ async def my_departments(
     except auth_service.AuthError as exc:
         raise_auth_error(exc)
         raise
-    return await auth_service.list_my_departments(db, workplace_id=session.workplace_id)
+    return await auth_service.list_my_departments(
+        db,
+        workplace_id=session.workplace_id,
+        department_id=session.department_id,
+        roles=list(session.roles),
+    )
 
 
 @router.post("/otp/send", response_model=SendOtpResponse)
@@ -342,12 +378,60 @@ async def verify_otp(body: VerifyOtpRequest) -> OkResponse:
         raise
 
 
+@router.post("/login/otp/send", response_model=SendOtpResponse)
+async def send_login_otp(
+    body: SendOtpRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    x_forwarded_for: str | None = Header(default=None),
+) -> SendOtpResponse:
+    try:
+        result = await auth_service.send_login_otp(
+            db,
+            phone=body.phone,
+            ip_address=_ip(request, x_forwarded_for),
+        )
+        return SendOtpResponse(
+            expires_in_sec=result["expires_in_sec"],
+            demo_code=result.get("demo_code"),
+            sms_sent=bool(result.get("sms_sent")),
+        )
+    except auth_service.AuthError as exc:
+        raise_auth_error(exc)
+        raise
+
+
+@router.post("/login/otp/verify", response_model=TokenPair)
+async def verify_login_otp(
+    body: LoginOtpVerifyRequest,
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+    x_forwarded_for: str | None = Header(default=None),
+) -> TokenPair:
+    try:
+        tokens = await auth_service.login_with_otp(
+            db,
+            phone=body.phone,
+            code=body.code,
+            membership_id=body.membership_id,
+            mfa_code=body.mfa_code,
+            ip_address=_ip(request, x_forwarded_for),
+            user_agent=request.headers.get("user-agent"),
+        )
+        set_refresh_cookie(response, tokens.refresh_token)
+        return tokens
+    except auth_service.AuthError as exc:
+        raise_auth_error(exc)
+        raise
+
+
 @router.post("/invite/sms", response_model=OkResponse)
 async def send_invite_sms(
     body: SendInviteSmsRequest,
-    auth: AuthContext = Depends(get_current_auth),
+    auth: AuthContext = Depends(require_permission("users.manage")),
 ) -> OkResponse:
-    """Send invite link/token by SMS via Kavenegar (admin/owner)."""
+    """Send invite link/token by SMS via sms.ir (admin/owner with users.manage)."""
     _ = auth
     try:
         result = await auth_service.send_invite_sms(
@@ -427,7 +511,8 @@ async def signup_register(
         return await auth_service.signup_register(
             db,
             full_name=body.full_name,
-            email=str(body.email),
+            medical_council_number=body.medical_council_number,
+            email=str(body.email) if body.email else None,
             phone=body.phone,
             password=body.password,
             organization=body.organization,
@@ -435,6 +520,7 @@ async def signup_register(
             plan_id=body.plan_id,
             city=body.city,
             country=body.country,
+            accepted_terms=body.accepted_terms,
             preferred_language=body.preferred_language,
             ip_address=_ip(request, x_forwarded_for),
             user_agent=request.headers.get("user-agent"),
@@ -452,12 +538,13 @@ async def signup_payment_confirm(
     db: AsyncSession = Depends(get_db),
     x_forwarded_for: str | None = Header(default=None),
 ) -> TokenPair:
-    """Payment stub confirm — activates workplace and returns session tokens."""
+    """Verify ZarinPal (or demo authority) then activate workplace + return session tokens."""
     try:
         tokens = await auth_service.signup_confirm_payment(
             db,
             signup_id=body.signup_id,
             checkout_id=body.checkout_id,
+            authority=body.authority,
             ip_address=_ip(request, x_forwarded_for),
             user_agent=request.headers.get("user-agent"),
         )
@@ -466,6 +553,32 @@ async def signup_payment_confirm(
     except auth_service.AuthError as exc:
         raise_auth_error(exc)
         raise
+
+
+@router.get("/signup/payment/zarinpal/callback")
+async def signup_zarinpal_callback(
+    Authority: str = Query(...),
+    Status: str = Query("OK"),
+    db: AsyncSession = Depends(get_db),
+):
+    """Browser return URL from ZarinPal after signup payment."""
+    try:
+        result = await auth_service.signup_zarinpal_callback(
+            db,
+            authority=Authority,
+            gateway_status=Status,
+        )
+    except auth_service.AuthError as exc:
+        if settings.app_env != "production":
+            raise_auth_error(exc)
+            raise
+        return RedirectResponse(url=settings.zarinpal_signup_failure_url, status_code=302)
+
+    # Always send the browser back to the front payment return URL so `?paid=1`
+    # can finish signup. Demo/JSON payloads remain available via XHR if needed.
+    if result.get("ok") is False:
+        return RedirectResponse(url=settings.zarinpal_signup_failure_url, status_code=302)
+    return RedirectResponse(url=settings.zarinpal_signup_success_url, status_code=302)
 
 
 @router.get("/owner/signups", response_model=list[SignupOut])

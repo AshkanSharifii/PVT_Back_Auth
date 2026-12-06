@@ -67,13 +67,14 @@ async def send_user_credentials_sms(
     db: AsyncSession,
     *,
     phone: str,
-    email: str,
+    email: str | None = None,
     password: str,
 ) -> dict[str, Any]:
-    """SMS new login email + password when an admin adds a user."""
-    message = settings.kavenegar_credentials_message_template.format(
-        email=email,
+    """SMS account-created notice with phone + temp password when an admin adds a user."""
+    message = settings.sms_ir_credentials_message_template.format(
+        phone=phone,
         password=password,
+        email=email or "",
     )
     try:
         result = await sms_client.send_text(phone=phone, message=message)
@@ -84,7 +85,7 @@ async def send_user_credentials_sms(
             db,
             purpose="user_credentials",
             recipient=phone,
-            payload={"email": email, "error": exc.message},
+            payload={"phone": phone, "error": exc.message},
             sent=False,
         )
         return {"ok": False, "sent": False, "error": exc.message}
@@ -93,7 +94,7 @@ async def send_user_credentials_sms(
         db,
         purpose="user_credentials",
         recipient=phone,
-        payload={"email": email, "demo": bool(result.get("demo")), "sent": sent},
+        payload={"phone": phone, "demo": bool(result.get("demo")), "sent": sent},
         sent=sent,
     )
     return {"ok": True, "sent": sent, "demo": bool(result.get("demo"))}

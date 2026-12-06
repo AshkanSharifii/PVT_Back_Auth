@@ -9,7 +9,7 @@ from sqlalchemy.orm import selectinload
 from app.config import get_settings
 from app.core.ids import new_opaque_token
 from app.core.mfa import generate_totp_secret
-from app.core.plans import PUBLIC_PLANS, get_plan
+from app.core.plans import PUBLIC_PLANS, get_plan, persist_plan_overrides, update_plan
 from app.core.redis import delete_key, get_json, set_json
 from app.core.security import hash_token
 from app.db.models import (
@@ -52,21 +52,31 @@ class OwnerError(Exception):
         self.status_code = status_code
 
 
+def _plan_definition_out(p: dict) -> PlanDefinitionOut:
+    return PlanDefinitionOut(
+        id=p["id"],  # type: ignore[arg-type]
+        name=p["name"],
+        name_key=p["name_key"],  # type: ignore[arg-type]
+        price_monthly_usd=float(p["price_monthly_usd"]),
+        price_monthly_rial=int(p["price_monthly_rial"]),
+        user_limit=int(p["user_limit"]),
+        department_limit=int(p["department_limit"]),
+        template_limit=int(p["template_limit"]),
+        storage_gb=int(p["storage_gb"]),
+        featured=bool(p.get("featured")),
+    )
+
+
 def list_plan_definitions() -> list[PlanDefinitionOut]:
-    return [
-        PlanDefinitionOut(
-            id=p["id"],  # type: ignore[arg-type]
-            name=p["name"],
-            price_monthly_usd=float(p["price_monthly_usd"]),
-            price_monthly_rial=int(p["price_monthly_rial"]),
-            user_limit=int(p["user_limit"]),
-            department_limit=int(p["department_limit"]),
-            template_limit=int(p["template_limit"]),
-            storage_gb=int(p["storage_gb"]),
-            featured=bool(p.get("featured")),
-        )
-        for p in PUBLIC_PLANS
-    ]
+    return [_plan_definition_out(p) for p in PUBLIC_PLANS]
+
+
+async def update_plan_definition(plan_id: str, patch: dict) -> PlanDefinitionOut:
+    updated = update_plan(plan_id, patch)
+    if updated is None:
+        raise OwnerError("Plan not found.", status_code=404)
+    await persist_plan_overrides()
+    return _plan_definition_out(updated)
 
 
 async def get_site_usage(db: AsyncSession, workplace_id: str) -> SiteUsageOut:
@@ -186,7 +196,7 @@ async def create_site_invite(
     workplace_id: str,
     email: str,
     display_name: str,
-    phone: str | None,
+    phone: str,
     password: str | None,
     roles: list[str],
     delivery: str,
@@ -205,15 +215,27 @@ async def create_site_invite(
         ),
     )
     mem = created.memberships[0] if created.memberships else None
+    invite_id = mem.id if mem else created.id
+    expires_at = None
+    if mem:
+        invite_row = await db.execute(
+            select(Invite)
+            .where(Invite.membership_id == mem.id)
+            .order_by(Invite.created_at.desc())
+        )
+        invite = invite_row.scalar_one_or_none()
+        if invite is not None:
+            invite_id = invite.id
+            expires_at = invite.expires_at
     return SiteInviteOut(
-        id=mem.id if mem else created.id,
+        id=invite_id,
         workplace_id=workplace_id,
         email=created.email,
         display_name=created.display_name,
         status="pending" if created.status == "invited" else "accepted",
         invite_url=created.invite_url,
         created_at=created.created_at,
-        expires_at=None,
+        expires_at=expires_at,
         credentials_sms_sent=created.credentials_sms_sent,
     )
 
@@ -231,6 +253,8 @@ def _invite_status(invite: Invite) -> str:
 
 
 async def list_site_invites(db: AsyncSession, workplace_id: str) -> list[SiteInviteOut]:
+    from app.services.admin_service import absolute_invite_url
+
     result = await db.execute(
         select(Invite)
         .join(Membership, Membership.id == Invite.membership_id)
@@ -241,14 +265,21 @@ async def list_site_invites(db: AsyncSession, workplace_id: str) -> list[SiteInv
     outs: list[SiteInviteOut] = []
     for invite in result.scalars().unique().all():
         user = invite.user
+        status = _invite_status(invite)
+        invite_url = None
+        if status == "pending":
+            cached = await get_json(f"invite_token:{invite.id}")
+            token = (cached or {}).get("token") if isinstance(cached, dict) else None
+            if token:
+                invite_url = absolute_invite_url(str(token))
         outs.append(
             SiteInviteOut(
                 id=invite.id,
                 workplace_id=workplace_id,
                 email=user.email if user else "",
                 display_name=user.display_name if user else "",
-                status=_invite_status(invite),  # type: ignore[arg-type]
-                invite_url=None,
+                status=status,  # type: ignore[arg-type]
+                invite_url=invite_url,
                 created_at=invite.created_at,
                 expires_at=invite.expires_at,
             )
@@ -269,8 +300,16 @@ async def resend_site_invite(db: AsyncSession, invite_id: str) -> SiteInviteOut:
         raise OwnerError("Only pending invites can be resent.")
     token = new_opaque_token()
     invite.token_hash = hash_token(token)
-    invite.expires_at = datetime.now(UTC) + timedelta(seconds=settings.invite_token_ttl_seconds)
-    invite_url = f"/invite?token={token}"
+    ttl = get_settings().invite_token_ttl_seconds
+    invite.expires_at = datetime.now(UTC) + timedelta(seconds=ttl)
+    from app.services.admin_service import absolute_invite_url
+
+    invite_url = absolute_invite_url(token)
+    await set_json(
+        f"invite_token:{invite.id}",
+        {"token": token},
+        ttl_seconds=ttl,
+    )
     user = invite.user
     mem = await db.get(Membership, invite.membership_id)
     workplace_id = mem.workplace_id if mem else ""
@@ -348,26 +387,50 @@ async def set_two_factor_enabled(
     db: AsyncSession,
     auth: AuthContext,
     enabled: bool,
+    *,
+    code: str | None = None,
 ) -> OwnerSecuritySettingsOut:
+    from app.core.mfa import provisioning_uri, verify_totp
+
     user = await db.get(User, auth.user_id)
     if user is None:
         raise OwnerError("User not found.", status_code=404)
+    otpauth_url: str | None = None
+    mfa_secret: str | None = None
     if enabled:
         if not user.mfa_secret:
             user.mfa_secret = generate_totp_secret()
-        # Confirm via /auth/mfa/confirm in production; demo enables immediately.
+        mfa_secret = user.mfa_secret
+        otpauth_url = provisioning_uri(
+            secret=user.mfa_secret,
+            email=user.email,
+            issuer=settings.app_name if hasattr(settings, "app_name") else "TebNote",
+        )
+        # Demo enables immediately; otherwise return provisioning URI so the UI
+        # can show a QR / secret and finish with /auth/mfa/confirm.
         if settings.allow_otp_demo:
             user.mfa_enabled = True
         else:
-            raise OwnerError(
-                "Complete MFA setup via POST /api/v1/auth/mfa/setup and /mfa/confirm.",
-                status_code=400,
-            )
+            await db.commit()
+            out = await get_security_settings(db, auth)
+            out.otpauth_url = otpauth_url
+            out.mfa_secret = mfa_secret
+            return out
     else:
+        if user.mfa_enabled:
+            if not code or not user.mfa_secret or not verify_totp(user.mfa_secret, code):
+                raise OwnerError(
+                    "Authenticator code required to disable MFA.",
+                    status_code=400,
+                )
         user.mfa_enabled = False
         user.mfa_secret = None
     await db.commit()
-    return await get_security_settings(db, auth)
+    out = await get_security_settings(db, auth)
+    if otpauth_url:
+        out.otpauth_url = otpauth_url
+        out.mfa_secret = mfa_secret
+    return out
 
 
 async def start_impersonation(
@@ -416,7 +479,13 @@ async def start_impersonation(
         "startedAt": started,
         "reason": reason.strip(),
     }
+    # Index by owner (canonical) and by target so get/end work after JWT switch.
     await set_json(f"impersonation:{auth.user_id}", payload, ttl_seconds=_IMPERSONATION_TTL)
+    await set_json(
+        f"impersonation_by_target:{target.id}",
+        {"ownerUserId": auth.user_id},
+        ttl_seconds=_IMPERSONATION_TTL,
+    )
     return ImpersonationSessionOut(
         active=True,
         target_user_id=target.id,
@@ -432,29 +501,61 @@ async def start_impersonation(
     )
 
 
+async def _resolve_impersonation_store(auth: AuthContext) -> tuple[str | None, dict | None]:
+    """Return (owner_user_id, payload) for the active support session."""
+    direct = await get_json(f"impersonation:{auth.user_id}")
+    if direct and direct.get("active"):
+        return auth.user_id, direct
+    by_target = await get_json(f"impersonation_by_target:{auth.user_id}")
+    if by_target and by_target.get("ownerUserId"):
+        owner_id = str(by_target["ownerUserId"])
+        stored = await get_json(f"impersonation:{owner_id}")
+        if stored and stored.get("active"):
+            return owner_id, stored
+    return None, None
+
+
 async def end_impersonation(db: AsyncSession, auth: AuthContext) -> ImpersonationSessionOut:
     from app.services import auth_service
 
-    key = f"impersonation:{auth.user_id}"
-    stored = await get_json(key)
-    await delete_key(key)
-    owner = await db.get(User, auth.user_id)
+    owner_id, stored = await _resolve_impersonation_store(auth)
+    if owner_id:
+        await delete_key(f"impersonation:{owner_id}")
+    target_id = (stored or {}).get("targetUserId") if stored else None
+    if target_id:
+        await delete_key(f"impersonation_by_target:{target_id}")
+    await delete_key(f"impersonation_by_target:{auth.user_id}")
+
+    owner_user_id = str((stored or {}).get("ownerUserId") or owner_id or "")
+    owner_membership_id = str((stored or {}).get("ownerMembershipId") or "")
+    if not owner_user_id:
+        return ImpersonationSessionOut(active=False)
+
+    owner = await db.get(User, owner_user_id)
     if owner is None:
         return ImpersonationSessionOut(active=False)
     result = await db.execute(
         select(Membership)
-        .where(Membership.id == auth.membership_id, Membership.user_id == auth.user_id)
+        .where(Membership.id == owner_membership_id, Membership.user_id == owner_user_id)
         .options(selectinload(Membership.workplace))
     )
     membership = result.scalar_one_or_none()
+    if membership is None:
+        # Fall back to any active owner membership.
+        result = await db.execute(
+            select(Membership)
+            .where(Membership.user_id == owner_user_id, Membership.status == MembershipStatus.active)
+            .options(selectinload(Membership.workplace))
+        )
+        membership = result.scalars().first()
     if membership is None:
         return ImpersonationSessionOut(active=False)
     tokens = await auth_service._issue_tokens(db, user=owner, membership=membership)
     await db.commit()
     return ImpersonationSessionOut(
         active=False,
-        owner_user_id=auth.user_id,
-        owner_membership_id=auth.membership_id,
+        owner_user_id=owner_user_id,
+        owner_membership_id=membership.id,
         access_token=tokens.access_token,
         refresh_token=tokens.refresh_token,
         reason=(stored or {}).get("reason") if isinstance(stored, dict) else None,
@@ -462,7 +563,7 @@ async def end_impersonation(db: AsyncSession, auth: AuthContext) -> Impersonatio
 
 
 async def get_impersonation(auth: AuthContext) -> ImpersonationSessionOut:
-    stored = await get_json(f"impersonation:{auth.user_id}")
+    _, stored = await _resolve_impersonation_store(auth)
     if not stored or not stored.get("active"):
         return ImpersonationSessionOut(active=False)
     started = stored.get("startedAt")
@@ -491,12 +592,14 @@ async def list_signup_requests(db: AsyncSession) -> list[SignupRequestOwnerOut]:
         SignupRequestOwnerOut(
             id=row.id,
             full_name=row.full_name,
+            medical_council_number=row.medical_council_number,
             email=row.email,
             phone=row.phone,
             organization=row.organization,
             org_type=row.org_type,
             city=row.city,
             country=row.country,
+            accepted_terms=bool(getattr(row, "accepted_terms", False)),
             plan=row.plan.value,  # type: ignore[arg-type]
             payment_status=row.payment_status.value,
             created_at=row.created_at,

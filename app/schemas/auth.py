@@ -26,10 +26,51 @@ SitePlan = Literal["starter", "professional", "enterprise"]
 
 
 class LoginRequest(CamelModel):
+    """Normal login is email + password only.
+
+    ``membershipId`` is optional (pick a workplace when the user has several).
+    ``mfaCode`` is only needed when that account has MFA enabled.
+    """
+
+    model_config = ConfigDict(
+        alias_generator=to_camel,
+        populate_by_name=True,
+        from_attributes=True,
+        json_schema_extra={
+            "examples": [
+                {
+                    "email": "doctor",
+                    "password": "12345678",
+                }
+            ]
+        },
+    )
+
     email: str = Field(min_length=1)
     password: str = Field(min_length=1)
-    membership_id: str | None = None
-    mfa_code: str | None = None
+    membership_id: str | None = Field(
+        default=None,
+        description="Optional. Omit to use the default membership; switch later via /auth/membership/switch.",
+    )
+    mfa_code: str | None = Field(
+        default=None,
+        description="Optional. Required only when MFA is enabled on the account.",
+    )
+
+
+class PhoneLoginRequest(CamelModel):
+    """Phone + password login."""
+
+    phone: str = Field(min_length=8)
+    password: str = Field(min_length=1)
+    membership_id: str | None = Field(
+        default=None,
+        description="Optional. Omit to use the default membership; switch later via /auth/membership/switch.",
+    )
+    mfa_code: str | None = Field(
+        default=None,
+        description="Optional. Required only when MFA is enabled on the account.",
+    )
 
 
 class SessionUser(CamelModel):
@@ -88,12 +129,10 @@ class SwitchMembershipRequest(CamelModel):
 
 
 class ChangeEmailRequest(CamelModel):
-    current_password: str
     new_email: EmailStr
 
 
 class ChangePasswordRequest(CamelModel):
-    current_password: str
     new_password: str = Field(min_length=8)
 
 
@@ -131,6 +170,7 @@ class MembershipOption(CamelModel):
     department_name: str | None = None
     roles: list[Role]
     status: str
+    workplace_status: Literal["active", "inactive"] = "active"
 
 
 class WorkplaceOut(CamelModel):
@@ -173,6 +213,16 @@ class SendOtpResponse(CamelModel):
     sms_sent: bool = False
 
 
+class LoginOtpVerifyRequest(CamelModel):
+    phone: str = Field(min_length=8)
+    code: str = Field(min_length=4, max_length=8)
+    membership_id: str | None = None
+    mfa_code: str | None = Field(
+        default=None,
+        description="Required when MFA is enabled on the account.",
+    )
+
+
 OrgType = Literal["clinic", "hospital", "other"]
 PaymentStatus = Literal["draft", "awaiting_payment", "paid", "failed"]
 
@@ -180,7 +230,9 @@ PaymentStatus = Literal["draft", "awaiting_payment", "paid", "failed"]
 class PlanOut(CamelModel):
     id: SitePlan
     name: str
+    name_key: Literal["planStarter", "planProfessional", "planEnterprise"]
     price_monthly_usd: int
+    price_monthly_rial: int = 0
     user_limit: int
     department_limit: int
     template_limit: int
@@ -192,13 +244,15 @@ class SignupRegisterRequest(CamelModel):
     """Complete self-serve signup after SMS OTP verification."""
 
     full_name: str = Field(min_length=2)
-    email: EmailStr
+    medical_council_number: str = Field(min_length=3, max_length=64)
+    email: EmailStr | None = None
     phone: str = Field(min_length=8)
-    password: str = Field(min_length=8)
+    password: str | None = Field(default=None, min_length=8)
     organization: str = Field(min_length=2)
     org_type: OrgType = "clinic"
     city: str | None = None
     country: str | None = None
+    accepted_terms: bool = False
     plan_id: SitePlan
     preferred_language: Language = "en"
 
@@ -208,7 +262,11 @@ class CheckoutSession(CamelModel):
     status: Literal["requires_payment"] = "requires_payment"
     client_secret: str
     amount_usd: int
+    amount_rial: int = 0
     plan_id: SitePlan
+    payment_url: str | None = None
+    authority: str | None = None
+    demo: bool = True
 
 
 class SignupRegisterResponse(CamelModel):
@@ -222,17 +280,20 @@ class SignupRegisterResponse(CamelModel):
 class SignupPaymentConfirmRequest(CamelModel):
     signup_id: str
     checkout_id: str
+    authority: str | None = None
 
 
 class SignupOut(CamelModel):
     id: str
     full_name: str
+    medical_council_number: str
     email: str
     phone: str
     organization: str
     org_type: str
     city: str | None = None
     country: str | None = None
+    accepted_terms: bool = False
     plan: SitePlan
     payment_status: PaymentStatus
     checkout_id: str | None = None

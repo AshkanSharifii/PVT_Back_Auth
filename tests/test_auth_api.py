@@ -31,7 +31,16 @@ async def test_health_and_login():
 
 
 @pytest.mark.asyncio
-async def test_otp_demo_without_kavenegar_key():
+async def test_otp_demo_without_sms_key(monkeypatch):
+    from app.config import get_settings
+
+    get_settings.cache_clear()
+    settings = get_settings()
+    monkeypatch.setattr(settings, "sms_ir_api_key", "")
+    monkeypatch.setattr(settings, "sms_ir_otp_template_id", None)
+    monkeypatch.setattr(settings, "sms_ir_line_number", "")
+    monkeypatch.setattr(settings, "otp_demo_mode", True)
+
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         sent = await client.post(
@@ -79,6 +88,7 @@ async def test_full_signup_flow():
             "/api/v1/auth/signup/register",
             json={
                 "fullName": "New Admin",
+                "medicalCouncilNumber": "MC-1001",
                 "email": email,
                 "phone": phone,
                 "password": "secret12",
@@ -87,6 +97,7 @@ async def test_full_signup_flow():
                 "city": "Tehran",
                 "country": "IR",
                 "planId": "professional",
+                "acceptedTerms": True,
             },
         )
         assert registered.status_code == 200, registered.text

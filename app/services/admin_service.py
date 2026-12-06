@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, date, datetime, timedelta
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -40,6 +40,15 @@ from app.services import notification_service
 from app.services.subscription_service import get_subscription, to_subscription_out
 
 settings = get_settings()
+
+
+def absolute_invite_url(token: str) -> str:
+    """Browser-ready invite link (front origin + path)."""
+    path = f"/invite?token={token}"
+    origins = settings.cors_origin_list
+    if not origins:
+        return path
+    return f"{origins[0].rstrip('/')}{path}"
 
 
 class AdminError(Exception):
@@ -133,7 +142,7 @@ async def list_users(
     status_filter: str | None = None,
 ) -> PaginatedUsers:
     page = max(1, page)
-    page_size = min(100, max(1, page_size))
+    page_size = min(200, max(1, page_size))
 
     result = await db.execute(
         select(User).options(selectinload(User.memberships)).order_by(User.created_at.desc())
@@ -147,6 +156,21 @@ async def list_users(
             if not _is_owner_account(u)
             and any(m.workplace_id == auth.workplace_id for m in u.memberships)
         ]
+        # Department-scoped admins only see people assigned to their department
+        # (or with no department yet — site-wide / unassigned).
+        if auth.department_id:
+            users = [
+                u
+                for u in users
+                if any(
+                    m.workplace_id == auth.workplace_id
+                    and (
+                        m.department_id is None
+                        or m.department_id == auth.department_id
+                    )
+                    for m in u.memberships
+                )
+            ]
 
     if search:
         q = search.lower()
@@ -172,6 +196,7 @@ async def list_users(
 async def get_user(db: AsyncSession, auth: AuthContext, user_id: str) -> UserAccountOut:
     user = await _load_user(db, user_id)
     _assert_may_manage(auth, user)
+    _assert_admin_site_scope(auth, user)
     return _user_out(user)
 
 
@@ -182,6 +207,13 @@ async def create_user(
 ) -> UserAccountOut:
     if "owner" not in auth.roles and payload.workplace_id != auth.workplace_id:
         raise AdminError("Admins may only add users to their own site.", status_code=403)
+    # Department-scoped admins may only invite into their own department.
+    if "owner" not in auth.roles and auth.department_id:
+        if not payload.department_id or payload.department_id != auth.department_id:
+            raise AdminError(
+                "Department admins may only add users to their assigned department.",
+                status_code=403,
+            )
 
     roles = list(payload.roles)
     if "owner" in roles:
@@ -200,11 +232,25 @@ async def create_user(
         if dept is None or dept.workplace_id != payload.workplace_id:
             raise AdminError("Department not found for this workplace.")
 
-    email = payload.email.strip().lower()
     delivery = payload.delivery
-    if delivery == "password" and (not payload.password or len(payload.password) < 8):
+    if (
+        delivery == "password"
+        and payload.password is not None
+        and len(payload.password) < 8
+    ):
         raise AdminError("Password must be at least 8 characters.")
-    # Phone is optional: when present, SMS credentials; otherwise admin shares password manually.
+
+    from app.core.sms import normalize_iran_phone
+
+    phone = normalize_iran_phone(payload.phone)
+    if not phone:
+        raise AdminError("Phone is required for sign-in.")
+
+    if payload.email and str(payload.email).strip():
+        email = str(payload.email).strip().lower()
+    else:
+        # Internal unique mailbox — users sign in with phone, not email.
+        email = f"user-{phone}@users.tebnote.app"
 
     existing = await db.execute(
         select(User).where(User.email == email).options(selectinload(User.memberships))
@@ -229,34 +275,36 @@ async def create_user(
         db.add(membership)
         if payload.display_name.strip():
             user.display_name = payload.display_name.strip()
-        if payload.phone and not user.phone:
-            from app.core.sms import normalize_iran_phone
-
-            user.phone = normalize_iran_phone(payload.phone)
-        if payload.password and len(payload.password) >= 8:
-            user.password_hash = hash_password(payload.password)
-            if payload.phone:
-                result = await notification_service.send_user_credentials_sms(
-                    db,
-                    phone=payload.phone,
-                    email=user.email,
-                    password=payload.password,
-                )
-                sms_sent = bool(result.get("sent") or result.get("demo"))
+        if not user.phone:
+            user.phone = phone
+        elif user.phone != phone:
+            raise AdminError("Phone number does not match this account.")
+        plain_password = (
+            payload.password
+            if payload.password and len(payload.password) >= 8
+            else new_opaque_token()[:12]
+        )
+        user.password_hash = hash_password(plain_password)
+        result = await notification_service.send_user_credentials_sms(
+            db,
+            phone=phone,
+            password=plain_password,
+        )
+        sms_sent = bool(result.get("sent") or result.get("demo") or not settings.sms_live)
         await db.commit()
         user = await _load_user(db, user.id)
         return _user_out(user, sms_sent=sms_sent)
 
     invited = delivery == "invite"
-    from app.core.sms import normalize_iran_phone
+    conflict = await db.execute(select(User).where(User.phone == phone))
+    if conflict.scalar_one_or_none():
+        raise AdminError("Phone number already registered.")
 
-    phone = normalize_iran_phone(payload.phone) if payload.phone else None
-    if phone:
-        conflict = await db.execute(select(User).where(User.phone == phone))
-        if conflict.scalar_one_or_none():
-            raise AdminError("Phone number already registered.")
-
-    plain_password = payload.password if not invited else new_opaque_token()[:16]
+    plain_password = (
+        payload.password
+        if payload.password and len(payload.password) >= 8
+        else new_opaque_token()[:12]
+    )
     user = User(
         id=new_id("user"),
         email=email,
@@ -264,7 +312,7 @@ async def create_user(
         display_name=payload.display_name.strip(),
         preferred_language=Language(payload.preferred_language),
         status=MembershipStatus.invited if invited else MembershipStatus.active,
-        password_hash=hash_password(plain_password or new_opaque_token()),
+        password_hash=hash_password(plain_password),
     )
     db.add(user)
     await db.flush()
@@ -291,21 +339,22 @@ async def create_user(
             expires_at=datetime.now(UTC) + timedelta(seconds=settings.invite_token_ttl_seconds),
         )
         db.add(invite)
-        invite_url = f"/invite?token={token}"
-        if phone:
-            await notification_service.send_invite_sms(db, phone=phone, invite_url=invite_url)
+        invite_url = absolute_invite_url(token)
+        from app.core.redis import set_json
+
+        await set_json(
+            f"invite_token:{invite.id}",
+            {"token": token},
+            ttl_seconds=settings.invite_token_ttl_seconds,
+        )
+        await notification_service.send_invite_sms(db, phone=phone, invite_url=invite_url)
     else:
-        assert payload.password
-        if payload.phone:
-            result = await notification_service.send_user_credentials_sms(
-                db,
-                phone=payload.phone,
-                email=email,
-                password=payload.password,
-            )
-            sms_sent = bool(result.get("sent") or result.get("demo") or not settings.sms_live)
-        else:
-            sms_sent = False
+        result = await notification_service.send_user_credentials_sms(
+            db,
+            phone=phone,
+            password=plain_password,
+        )
+        sms_sent = bool(result.get("sent") or result.get("demo") or not settings.sms_live)
 
     await db.commit()
     user = await _load_user(db, user.id)
@@ -337,6 +386,16 @@ def _assert_admin_site_scope(auth: AuthContext, user: User) -> None:
         return
     if not any(m.workplace_id == auth.workplace_id for m in user.memberships):
         raise AdminError("Admins may only manage users at their own site.", status_code=403)
+    if auth.department_id:
+        if not any(
+            m.workplace_id == auth.workplace_id
+            and (m.department_id is None or m.department_id == auth.department_id)
+            for m in user.memberships
+        ):
+            raise AdminError(
+                "Department admins may only manage users in their assigned department.",
+                status_code=403,
+            )
 
 
 async def _kick_sessions(db: AsyncSession, user_id: str) -> None:
@@ -421,11 +480,22 @@ async def update_membership_roles(
         raise AdminError("Invalid role in request.")
     user = await _load_user(db, user_id)
     _assert_may_manage(auth, user)
+    _assert_admin_site_scope(auth, user)
     membership = next((m for m in user.memberships if m.id == membership_id), None)
     if membership is None:
         raise AdminError("Membership not found.", status_code=404)
     if "owner" not in auth.roles and membership.workplace_id != auth.workplace_id:
         raise AdminError("Cannot manage memberships outside your site.", status_code=403)
+    if (
+        "owner" not in auth.roles
+        and auth.department_id
+        and membership.department_id
+        and membership.department_id != auth.department_id
+    ):
+        raise AdminError(
+            "Department admins may only manage memberships in their assigned department.",
+            status_code=403,
+        )
     if "owner" in (membership.roles or []):
         raise AdminError("Platform owner memberships cannot be edited.", status_code=403)
     membership.roles = roles
@@ -442,11 +512,22 @@ async def remove_membership(
 ) -> UserAccountOut:
     user = await _load_user(db, user_id)
     _assert_may_manage(auth, user)
+    _assert_admin_site_scope(auth, user)
     membership = next((m for m in user.memberships if m.id == membership_id), None)
     if membership is None:
         raise AdminError("Membership not found.", status_code=404)
     if "owner" not in auth.roles and membership.workplace_id != auth.workplace_id:
         raise AdminError("Cannot manage memberships outside your site.", status_code=403)
+    if (
+        "owner" not in auth.roles
+        and auth.department_id
+        and membership.department_id
+        and membership.department_id != auth.department_id
+    ):
+        raise AdminError(
+            "Department admins may only manage memberships in their assigned department.",
+            status_code=403,
+        )
     if "owner" in (membership.roles or []):
         raise AdminError("Platform owner memberships cannot be removed.", status_code=403)
     membership.status = MembershipStatus.revoked
@@ -542,13 +623,31 @@ async def list_audit(
 
     page = max(1, page)
     page_size = min(200, max(1, page_size))
-    total = (await db.execute(select(func.count()).select_from(AuthAuditEvent))).scalar_one()
     result = await db.execute(
-        select(AuthAuditEvent)
-        .order_by(AuthAuditEvent.created_at.desc())
-        .offset((page - 1) * page_size)
-        .limit(page_size)
+        select(AuthAuditEvent).order_by(AuthAuditEvent.created_at.desc())
     )
+    rows = list(result.scalars().all())
+    if "owner" not in auth.roles:
+        scoped: list[AuthAuditEvent] = []
+        for row in rows:
+            payload = row.payload or {}
+            wp = (
+                payload.get("workplaceId")
+                or payload.get("workplace_id")
+                or payload.get("targetWorkplaceId")
+                or payload.get("target_workplace_id")
+            )
+            # Keep events with no workplace tag only for the acting user at this site,
+            # otherwise require an explicit workplace match.
+            if wp and wp != auth.workplace_id:
+                continue
+            if not wp and row.user_id and row.user_id != auth.user_id:
+                continue
+            scoped.append(row)
+        rows = scoped
+    total = len(rows)
+    start = (page - 1) * page_size
+    page_rows = rows[start : start + page_size]
     items = [
         {
             "id": row.id,
@@ -558,7 +657,7 @@ async def list_audit(
             "ipAddress": row.ip_address,
             "createdAt": row.created_at,
         }
-        for row in result.scalars().all()
+        for row in page_rows
     ]
     return {"items": items, "total": int(total or 0), "page": page, "pageSize": page_size}
 
@@ -614,6 +713,10 @@ async def list_departments(
     result = await db.execute(
         select(Department).where(Department.workplace_id == target).order_by(Department.name)
     )
+    rows = list(result.scalars().all())
+    # Dept-scoped site admins only see their assigned department.
+    if "owner" not in auth.roles and auth.department_id:
+        rows = [d for d in rows if d.id == auth.department_id]
     return [
         DepartmentAdminOut(
             id=d.id,
@@ -622,7 +725,7 @@ async def list_departments(
             code=d.code,
             status=d.status.value,  # type: ignore[arg-type]
         )
-        for d in result.scalars().all()
+        for d in rows
     ]
 
 
@@ -633,6 +736,12 @@ async def create_department(
 ) -> DepartmentAdminOut:
     if "owner" not in auth.roles and payload.workplace_id != auth.workplace_id:
         raise AdminError("Forbidden.", status_code=403)
+    # Department-scoped admins may manage templates for their dept only — not create depts.
+    if "owner" not in auth.roles and auth.department_id:
+        raise AdminError(
+            "Only site-wide admins can create departments.",
+            status_code=403,
+        )
     wp = await db.get(Workplace, payload.workplace_id)
     if wp is None:
         raise AdminError("Workplace not found.", status_code=404)
@@ -697,11 +806,12 @@ async def dashboard_stats(db: AsyncSession, auth: AuthContext) -> DashboardStats
             )
         ).scalar_one()
         organizations = 1
+        dept_clause = [Department.workplace_id == auth.workplace_id]
+        if auth.department_id:
+            dept_clause.append(Department.id == auth.department_id)
         departments = (
             await db.execute(
-                select(func.count())
-                .select_from(Department)
-                .where(Department.workplace_id == auth.workplace_id)
+                select(func.count()).select_from(Department).where(and_(*dept_clause))
             )
         ).scalar_one()
         pending = (

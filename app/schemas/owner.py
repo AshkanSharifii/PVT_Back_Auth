@@ -11,6 +11,7 @@ from app.schemas.auth import CamelModel, SitePlan
 class PlanDefinitionOut(CamelModel):
     id: SitePlan
     name: str
+    name_key: Literal["planStarter", "planProfessional", "planEnterprise"]
     price_monthly_usd: float
     price_monthly_rial: int
     user_limit: int
@@ -18,6 +19,16 @@ class PlanDefinitionOut(CamelModel):
     template_limit: int
     storage_gb: int
     featured: bool = False
+
+
+class PlanDefinitionUpdateRequest(CamelModel):
+    price_monthly_usd: float | None = Field(default=None, ge=0)
+    price_monthly_rial: int | None = Field(default=None, ge=0)
+    user_limit: int | None = Field(default=None, ge=1)
+    department_limit: int | None = Field(default=None, ge=1)
+    template_limit: int | None = Field(default=None, ge=1)
+    storage_gb: int | None = Field(default=None, ge=1)
+    featured: bool | None = None
 
 
 class SiteUsageOut(CamelModel):
@@ -64,9 +75,9 @@ class PlatformHealthOut(CamelModel):
 
 class SiteInviteCreateRequest(CamelModel):
     workplace_id: str
-    email: EmailStr
+    email: EmailStr | None = None
     display_name: str = Field(min_length=1, max_length=255)
-    phone: str | None = Field(default=None, min_length=8, max_length=32)
+    phone: str = Field(min_length=8, max_length=32)
     password: str | None = Field(default=None, min_length=8, max_length=128)
     roles: list[str] = Field(default_factory=lambda: ["admin"])
     delivery: Literal["password", "invite"] = "invite"
@@ -87,10 +98,14 @@ class SiteInviteOut(CamelModel):
 class OwnerSecuritySettingsOut(CamelModel):
     two_factor_enabled: bool
     sessions: list[dict] = Field(default_factory=list)
+    otpauth_url: str | None = None
+    mfa_secret: str | None = None
 
 
 class SetTwoFactorRequest(CamelModel):
     enabled: bool
+    # Authenticator code required when disabling MFA that is already on.
+    code: str | None = None
 
 
 class ImpersonationStartRequest(CamelModel):
@@ -132,12 +147,14 @@ class PaginatedAudit(CamelModel):
 class SignupRequestOwnerOut(CamelModel):
     id: str
     full_name: str
+    medical_council_number: str
     email: str
     phone: str
     organization: str
     org_type: str
     city: str | None = None
     country: str | None = None
+    accepted_terms: bool = False
     plan: SitePlan
     payment_status: str
     created_at: datetime

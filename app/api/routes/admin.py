@@ -50,7 +50,7 @@ async def list_users(
     auth: AuthContext = Depends(require_permission("users.manage")),
     db: AsyncSession = Depends(get_db),
     page: int = Query(1, ge=1),
-    page_size: int = Query(20, ge=1, le=100),
+    page_size: int = Query(20, ge=1, le=200, alias="pageSize"),
     search: str | None = None,
     status: str | None = None,
 ):
@@ -227,14 +227,14 @@ async def list_audit(
     auth: AuthContext = Depends(require_roles("admin", "owner")),
     db: AsyncSession = Depends(get_db),
     page: int = Query(1, ge=1),
-    page_size: int = Query(50, ge=1, le=200),
+    page_size: int = Query(50, ge=1, le=200, alias="pageSize"),
 ):
     return await admin_service.list_audit(db, auth, page=page, page_size=page_size)
 
 
 @router.get("/departments")
 async def list_departments(
-    workplace_id: str | None = None,
+    workplace_id: str | None = Query(None, alias="workplaceId"),
     auth: AuthContext = Depends(require_permission("departments.manage")),
     db: AsyncSession = Depends(get_db),
 ):

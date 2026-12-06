@@ -25,6 +25,7 @@ ROLE_PERMISSIONS: dict[str, list[str]] = {
         "document.route",
         "document.read",
         "inbox.manage",
+        "templates.manage",
     ],
     "admin": [
         "patients.read",
