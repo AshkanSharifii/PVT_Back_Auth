@@ -74,12 +74,17 @@ def _normalize_medical_council_number(value: str) -> str:
     return "".join(ch for ch in value.strip() if ch.isalnum() or ch in {"-", "_"})
 
 
-def _signup_fallback_email(*, medical_council_number: str, phone: str) -> str:
-    normalized_mc = _normalize_medical_council_number(medical_council_number).lower()
+def _signup_fallback_email(*, phone: str) -> str:
+    """Internal unique mailbox only — product sign-in is phone, not email."""
     normalized_phone = "".join(ch for ch in phone if ch.isdigit())
-    seed = normalized_mc or normalized_phone or new_opaque_token()[:8]
+    seed = normalized_phone or new_opaque_token()[:8]
     # Use a non-reserved domain — EmailStr rejects `.local` (special-use).
-    return f"mc-{seed}@users.tebnote.app"
+    return f"user-{seed}@users.tebnote.app"
+
+
+def _is_synthetic_account_email(email: str | None) -> bool:
+    value = (email or "").strip().lower()
+    return value.endswith("@users.tebnote.app") or value.endswith("@tebnote.local")
 
 
 def _signup_fallback_password() -> str:
@@ -1210,18 +1215,17 @@ async def signup_register(
     normalized_medical_council_number = _normalize_medical_council_number(medical_council_number)
     if len(normalized_medical_council_number) < 3:
         raise AuthError("Medical council number is required.", status_code=400)
-    normalized_email = _normalize_email(str(email)) if email else _signup_fallback_email(
-        medical_council_number=normalized_medical_council_number,
-        phone=normalized_phone,
-    )
+    provided_email = _normalize_email(str(email)) if email and str(email).strip() else None
+    if provided_email and _is_synthetic_account_email(provided_email):
+        provided_email = None
+    normalized_email = provided_email or _signup_fallback_email(phone=normalized_phone)
 
     if await _load_user_by_email(db, normalized_email):
         normalized_email = _signup_fallback_email(
-            medical_council_number=f"{normalized_medical_council_number}-{new_opaque_token()[:6]}",
-            phone=normalized_phone,
+            phone=f"{normalized_phone}-{new_opaque_token()[:6]}",
         )
         if await _load_user_by_email(db, normalized_email):
-            raise AuthError("Could not allocate a unique account email.", status_code=409)
+            raise AuthError("Could not allocate a unique account identity.", status_code=409)
     existing_phone_user = await _load_user_by_phone(db, normalized_phone)
     if existing_phone_user:
         resumed = await _resume_unpaid_signup(
@@ -1262,7 +1266,8 @@ async def signup_register(
             status=WorkplaceStatus.inactive,  # activated after payment
             timezone="Asia/Tehran",
             default_language=lang,
-            contact_email=normalized_email,
+            # Never store synthetic login placeholders as site contact email.
+            contact_email=provided_email,
             plan=site_plan,
             onboarded_at=datetime.now(UTC),
             address=", ".join([p for p in [city, country] if p]) or None,
